@@ -87,10 +87,17 @@ const (
 
 // Model is the top-level TUI model that wraps the chat page.
 type appModel struct {
-	toolRenderers *tool.Registry
-	ar            *animation.Runtime
-	shutdownDone  <-chan struct{}
-	cleanupOnce   sync.Once
+	toolRenderers    *tool.Registry
+	ar               *animation.Runtime
+	shutdownDone     <-chan struct{}
+	cleanupOnce      sync.Once
+	explicitSession  bool
+	isolateTabState  bool
+	instanceTabs     []InstanceTab
+	instanceActiveID string
+	resumeUpdate     func(ProgramResumeSnapshot)
+	resumeClear      func()
+	resumeContinued  func()
 
 	// cleanupAllOnce guards the full cleanupAll shutdown sequence so repeat
 	// invocations (ExitSessionMsg followed by ExitConfirmedMsg, …) are no-ops:
@@ -338,6 +345,27 @@ type Transcriber interface {
 
 // Option configures the TUI.
 type Option func(*appModel)
+
+// WithExplicitSession gives a requested session precedence over saved tabs.
+func WithExplicitSession() Option {
+	return func(m *appModel) { m.explicitSession = true }
+}
+
+// WithInstanceTabs restores a per-process instance's ordered tabs and active tab
+// without reading or mutating the shared restore_tabs state.
+func WithInstanceTabs(extraTabs []InstanceTab, activeSessionID string) Option {
+	return func(m *appModel) {
+		m.instanceTabs = extraTabs
+		m.instanceActiveID = activeSessionID
+		m.isolateTabState = true
+		m.explicitSession = true
+	}
+}
+
+// WithProgramResume wires terminal resume reporting to the TUI tab lifecycle.
+func WithProgramResume(update func(ProgramResumeSnapshot), clearReport, continued func()) Option {
+	return func(m *appModel) { m.resumeUpdate, m.resumeClear, m.resumeContinued = update, clearReport, continued }
+}
 
 // WithStartupBannerAnimation enables the one-time startup animation.
 func WithStartupBannerAnimation() Option {
@@ -612,8 +640,12 @@ func New(ctx context.Context, spawner SessionSpawner, initialApp *app.App, initi
 	sv.AddSession(ctx, initialApp, initialApp.Session(), initialWorkingDir, cleanup)
 	m.ensureTab(sessID)
 
-	// Restore persisted tabs or persist the initial one.
-	m.restoreTabs(ctx, ts, sv, spawner, initialApp, sessID, initialWorkingDir)
+	// Restore instance tabs or persisted restore_tabs state.
+	if m.isolateTabState {
+		m.restoreInstanceTabs(ctx, sv, sessID)
+	} else {
+		m.restoreTabs(ctx, ts, sv, spawner, initialApp, sessID, initialWorkingDir)
+	}
 
 	// Initialize tab bar with current tabs
 	m.syncTabs()
@@ -843,7 +875,9 @@ func (m *appModel) contextShutdownCmd() tea.Cmd {
 
 // Init initializes the model.
 func (m *appModel) Init() tea.Cmd {
-	return tea.Batch(m.init(), m.loadHistoryCmd(), m.waitForThemeChange(), m.tourStartupCmd(), m.autoThemeInitCmd(), m.refreshPlanSidebarCmd(), m.initTmuxVisibilityCmd(), m.refreshProgramStatus(), m.programStatusProbeCmd())
+	initCmd := m.init()
+	m.updateProgramResume()
+	return tea.Batch(initCmd, m.loadHistoryCmd(), m.waitForThemeChange(), m.tourStartupCmd(), m.autoThemeInitCmd(), m.refreshPlanSidebarCmd(), m.initTmuxVisibilityCmd(), m.refreshProgramStatus(), m.programStatusProbeCmd())
 }
 
 // loadHistoryCmd reads the command history off the UI goroutine, so the
@@ -921,34 +955,47 @@ func (m *appModel) init() tea.Cmd {
 		tabID := m.pendingActiveTab
 		m.pendingActiveTab = ""
 		_, switchCmd := m.handleSwitchTab(tabID)
+		if m.supervisor.ActiveID() != tabID {
+			return tea.Batch(m.init(), switchCmd)
+		}
 		return tea.Batch(m.dialogMgr.Init(), switchCmd, m.syncInputCursor(), shutdownCmd)
 	}
 
 	// If the initial tab has a pending session restore, go through
 	// replaceActiveSession — the same code path as the /sessions command.
 	activeID := m.supervisor.ActiveID()
+	var restoreFailure tea.Cmd
 	if tab := m.tabs[activeID]; tab != nil && tab.pendingRestore != nil {
 		oldSessionID := *tab.pendingRestore
-		tab.pendingRestore = nil
 		if store := m.application.SessionStore(); store != nil {
 			if sess, err := store.GetSession(m.ctx(), oldSessionID); err == nil {
 				_, cmd := m.replaceActiveSession(m.ctx(), sess)
+				if m.application.Session() != sess {
+					restoreFailure = cmd
+				} else {
+					tab.pendingRestore = nil
 
-				if m.tuiStore != nil && sess.WorkingDir != "" {
-					if err := m.tuiStore.UpdateTabWorkingDir(m.ctx(), oldSessionID, sess.WorkingDir); err != nil {
-						slog.Warn("Failed to update persisted working dir", "error", err)
+					if m.persistTabsEnabled() && sess.WorkingDir != "" {
+						if err := m.tuiStore.UpdateTabWorkingDir(m.ctx(), oldSessionID, sess.WorkingDir); err != nil {
+							slog.Warn("Failed to update persisted working dir", "error", err)
+						}
 					}
+
+					cmd = tea.Batch(cmd, m.applySidebarCollapsed(activeID))
+					m.persistActiveTab(sess.ID)
+
+					return tea.Batch(m.dialogMgr.Init(), cmd, m.syncInputCursor(), shutdownCmd)
 				}
-
-				cmd = tea.Batch(cmd, m.applySidebarCollapsed(activeID))
-				m.persistActiveTab(sess.ID)
-
-				return tea.Batch(m.dialogMgr.Init(), cmd, m.syncInputCursor(), shutdownCmd)
+			} else {
+				tab.pendingRestore = nil
 			}
+		} else {
+			tab.pendingRestore = nil
 		}
 	}
 
 	return tea.Batch(
+		restoreFailure,
 		shutdownCmd,
 		m.dialogMgr.Init(),
 		m.activeTab.chatPage.Init(),
@@ -984,6 +1031,10 @@ func (m *appModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	stateCmd := m.applyTabEvent(m.activeTab, msg)
 	wasContentFocused := m.focusedPanel == PanelContent
 	model, cmd := m.update(msg)
+	if _, ok := msg.(tea.ResumeMsg); ok && m.resumeContinued != nil {
+		m.resumeContinued()
+	}
+	m.updateProgramResume()
 	if m.activeTab.editor != oldEditor {
 		if bar := attachmentBarOf(oldEditor); bar != nil {
 			bar.SetFocused(false)
@@ -1173,7 +1224,7 @@ func (m *appModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.hideSidebar {
 			return m, nil
 		}
-		if m.tuiStore != nil {
+		if m.persistTabsEnabled() {
 			persistedID := m.persistedSessionID(m.supervisor.ActiveID())
 			if err := m.tuiStore.ToggleSidebarCollapsed(m.ctx(), persistedID); err != nil {
 				slog.Warn("Failed to persist sidebar collapsed state", "error", err)
@@ -1338,6 +1389,7 @@ func (m *appModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.forwardDialog(msg)
 
 	case dialog.ExitConfirmedMsg:
+		m.clearProgramResume()
 		m.cleanupAll()
 		quit := m.quitCmd()
 		return m, quit
@@ -1428,6 +1480,7 @@ func (m *appModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.supervisor != nil && m.supervisor.Count() > 1 {
 			return m.handleCloseTab(m.supervisor.ActiveID())
 		}
+		m.clearProgramResume()
 		m.cleanupAll()
 		quit := m.quitCmd()
 		return m, quit
@@ -1935,9 +1988,12 @@ func (m *appModel) handleLoadSession(sessionID string) (tea.Model, tea.Cmd) {
 		oldPersistedID := m.persistedSessionID(activeID)
 
 		model, cmd := m.replaceActiveSession(ctx, sess)
+		if m.application.Session() != sess {
+			return model, cmd
+		}
 
 		// Update tuistate: replace old persisted ID with the loaded session's ID
-		if m.tuiStore != nil {
+		if m.persistTabsEnabled() {
 			if err := m.tuiStore.UpdateTabSessionID(ctx, oldPersistedID, sess.ID); err != nil {
 				slog.WarnContext(ctx, "Failed to update tab session ID after in-place load", "error", err)
 			}
@@ -1960,7 +2016,7 @@ func (m *appModel) handleLoadSession(sessionID string) (tea.Model, tea.Cmd) {
 	}
 
 	// Persist the new tab using the loaded session's persisted ID (not the ephemeral tab ID).
-	if m.tuiStore != nil {
+	if m.persistTabsEnabled() {
 		if err := m.tuiStore.AddTab(ctx, sess.ID, workingDir); err != nil {
 			slog.WarnContext(ctx, "Failed to persist loaded session tab", "error", err)
 		}
@@ -1992,33 +2048,26 @@ func (m *appModel) handleLoadSession(sessionID string) (tea.Model, tea.Cmd) {
 // a fresh runtime is spawned via the supervisor so that tools operate in the correct directory.
 func (m *appModel) replaceActiveSession(ctx context.Context, sess *session.Session) (tea.Model, tea.Cmd) {
 	activeID := m.supervisor.ActiveID()
-	m.preparePageReplacement(activeID)
-	m.bindTabSession(activeID, sess.ID)
-
-	slog.DebugContext(ctx, "Replacing empty session in-place", "tab_id", activeID, "loaded_session", sess.ID)
-
-	// Cleanup old editor for the active session
-	if tab := m.tabs[activeID]; tab != nil && tab.editor != nil {
-		tab.editor.Cleanup()
-	}
-
-	// If the loaded session's working directory differs from the runner's,
-	// we need a fresh runtime whose tools operate in the correct directory.
 	runner := m.supervisor.GetRunner(activeID)
 	sessWorkingDir := sess.WorkingDir
 	if sessWorkingDir != "" && runner != nil && sessWorkingDir != runner.WorkingDir {
-		newApp, _, spawnCleanup, err := m.supervisor.Spawner()(ctx, sessWorkingDir)
-		if err == nil {
-			slog.DebugContext(ctx, "Respawning runtime for working dir mismatch",
-				"tab_id", activeID,
-				"old_dir", runner.WorkingDir,
-				"new_dir", sessWorkingDir)
-			m.supervisor.ReplaceRunnerApp(ctx, activeID, newApp, sessWorkingDir, spawnCleanup)
-			m.application = newApp
-		} else {
-			slog.WarnContext(ctx, "Failed to respawn runtime for working dir, using existing",
-				"working_dir", sessWorkingDir, "error", err)
+		spawner := m.supervisor.Spawner()
+		if spawner == nil {
+			return m, notification.ErrorCmd("Cannot restore session: workspace runtime is unavailable")
 		}
+		newApp, _, spawnCleanup, err := spawner(ctx, sessWorkingDir)
+		if err != nil {
+			return m, notification.ErrorCmd(fmt.Sprintf("Cannot restore session workspace: %v", err))
+		}
+		m.supervisor.ReplaceRunnerApp(ctx, activeID, newApp, sessWorkingDir, spawnCleanup)
+		m.application = newApp
+	}
+
+	m.preparePageReplacement(activeID)
+	m.bindTabSession(activeID, sess.ID)
+	slog.DebugContext(ctx, "Replacing empty session in-place", "tab_id", activeID, "loaded_session", sess.ID)
+	if tab := m.tabs[activeID]; tab != nil && tab.editor != nil {
+		tab.editor.Cleanup()
 	}
 
 	// Replace the session in the app and rebuild all per-session components.
@@ -2062,7 +2111,7 @@ func (m *appModel) handleClearSession() (tea.Model, tea.Cmd) {
 	m.activeTab.sessionState.SetPreviousMessage(nil)
 
 	// Update persisted tab to point to the new session.
-	if m.tuiStore != nil {
+	if m.persistTabsEnabled() {
 		ctx := m.ctx()
 		if err := m.tuiStore.UpdateTabSessionID(ctx, oldPersistedID, newSess.ID); err != nil {
 			slog.WarnContext(ctx, "Failed to update tab session ID after clear", "error", err)
@@ -2149,7 +2198,7 @@ func (m *appModel) handleSpawnSession(workingDir string) (tea.Model, tea.Cmd) {
 	}
 
 	// Persist the new tab (for new tabs, persisted ID == runtime tab ID).
-	if m.tuiStore != nil {
+	if m.persistTabsEnabled() {
 		if err := m.tuiStore.AddTab(ctx, sessionID, workingDir); err != nil {
 			slog.WarnContext(ctx, "Failed to persist new tab", "error", err)
 		}
@@ -2184,6 +2233,7 @@ func (m *appModel) openWorkingDirPicker() (tea.Model, tea.Cmd) {
 // content and draft text are retained when switching back to a tab.
 func (m *appModel) handleSwitchTab(sessionID string) (tea.Model, tea.Cmd) {
 	outgoing := m.activeTab
+	outgoingID := m.supervisor.ActiveID()
 	runner := m.supervisor.SwitchTo(sessionID)
 	if runner == nil {
 		return m, notification.ErrorCmd("Session not found")
@@ -2213,14 +2263,20 @@ func (m *appModel) handleSwitchTab(sessionID string) (tea.Model, tea.Cmd) {
 	tab := m.ensureTab(sessionID)
 	if tab.pendingRestore != nil {
 		oldSessionID := *tab.pendingRestore
-		tab.pendingRestore = nil
 		m.application = runner.App
 		if store := runner.App.SessionStore(); store != nil {
 			if sess, err := store.GetSession(m.ctx(), oldSessionID); err == nil {
-				m.persistActiveTab(sess.ID)
 				model, cmd := m.replaceActiveSession(m.ctx(), sess)
+				if m.application.Session() != sess {
+					if previous := m.supervisor.SwitchTo(outgoingID); previous != nil {
+						m.application = previous.App
+					}
+					return m, tea.Batch(cmd, outgoing.editor.Focus())
+				}
+				tab.pendingRestore = nil
+				m.persistActiveTab(sess.ID)
 
-				if m.tuiStore != nil && sess.WorkingDir != "" {
+				if m.persistTabsEnabled() && sess.WorkingDir != "" {
 					if err := m.tuiStore.UpdateTabWorkingDir(m.ctx(), oldSessionID, sess.WorkingDir); err != nil {
 						slog.Warn("Failed to update persisted working dir", "error", err)
 					}
@@ -2231,6 +2287,7 @@ func (m *appModel) handleSwitchTab(sessionID string) (tea.Model, tea.Cmd) {
 			}
 		}
 		// Fall through to normal tab switch if session couldn't be loaded.
+		tab.pendingRestore = nil
 	}
 
 	// Get or create per-session components.
@@ -2240,6 +2297,9 @@ func (m *appModel) handleSwitchTab(sessionID string) (tea.Model, tea.Cmd) {
 	if !pageExists || !editorExists {
 		// Create all missing components at once.
 		m.initSessionComponents(sessionID, runner.App, runner.App.Session())
+		if !m.ready {
+			m.startupContextPage = m.activeTab.chatPage
+		}
 		m.applySidebarCollapsed(sessionID)
 	} else {
 		m.application = runner.App
@@ -2299,7 +2359,7 @@ func (m *appModel) applySidebarCollapsed(sessionID string) tea.Cmd {
 func (m *appModel) handleReorderTab(msg messages.ReorderTabMsg) {
 	m.supervisor.ReorderTab(msg.FromIdx, msg.ToIdx)
 
-	if m.tuiStore != nil {
+	if m.persistTabsEnabled() {
 		tabs, _ := m.supervisor.GetTabs()
 		ids := make([]string, len(tabs))
 		for i, tab := range tabs {
@@ -2336,7 +2396,7 @@ func (m *appModel) handleCloseTab(sessionID string) (tea.Model, tea.Cmd) {
 		if err != nil {
 			return m, notification.ErrorCmd("Failed to spawn session: " + err.Error())
 		}
-		if m.tuiStore != nil {
+		if m.persistTabsEnabled() {
 			if err := m.tuiStore.AddTab(ctx, newID, workingDir); err != nil {
 				slog.WarnContext(ctx, "Failed to persist new tab", "error", err)
 			}
@@ -2374,7 +2434,7 @@ func (m *appModel) handleCloseTab(sessionID string) (tea.Model, tea.Cmd) {
 
 	var cmds []tea.Cmd
 	// Remove from persistent store using the persisted session-store ID.
-	if m.tuiStore != nil {
+	if m.persistTabsEnabled() {
 		ctx, cancel := context.WithTimeout(m.ctx(), 1*time.Second)
 		defer cancel()
 		if err := m.tuiStore.RemoveTab(ctx, persistedID); err != nil {

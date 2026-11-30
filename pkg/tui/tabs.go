@@ -50,9 +50,16 @@ func (m *appModel) ensureTab(tabID string) *tabModel {
 	return tab
 }
 
+// persistTabsEnabled reports whether tab layout mutations should be persisted
+// to the shared tuistate database. Resumed per-process instances isolate their
+// tab layout so they never contaminate shared restore_tabs state.
+func (m *appModel) persistTabsEnabled() bool {
+	return m.tuiStore != nil && !m.isolateTabState
+}
+
 // persistActiveTab writes the active tab ID to the tuistate store.
 func (m *appModel) persistActiveTab(persistedID string) {
-	if m.tuiStore == nil {
+	if !m.persistTabsEnabled() {
 		return
 	}
 	if err := m.tuiStore.SetActiveTab(m.ctx(), persistedID); err != nil {
@@ -62,7 +69,7 @@ func (m *appModel) persistActiveTab(persistedID string) {
 
 // persistFreshTab clears the tab store and writes a single initial tab.
 func (m *appModel) persistFreshTab(ctx context.Context, sessionID, workingDir string) {
-	if m.tuiStore == nil {
+	if !m.persistTabsEnabled() {
 		return
 	}
 	if err := m.tuiStore.ClearTabs(ctx); err != nil {
@@ -73,6 +80,21 @@ func (m *appModel) persistFreshTab(ctx context.Context, sessionID, workingDir st
 	}
 	if err := m.tuiStore.SetActiveTab(ctx, sessionID); err != nil {
 		slog.WarnContext(ctx, "Failed to set active tab", "error", err)
+	}
+}
+
+// restoreInstanceTabs attaches the already-loaded tabs of a resumed instance in
+// their saved order without reading or mutating shared tuistate tab storage.
+func (m *appModel) restoreInstanceTabs(ctx context.Context, sv *supervisor.Supervisor, initialTabID string) {
+	for _, tab := range m.instanceTabs {
+		if tab.App == nil || tab.Session == nil {
+			continue
+		}
+		id := sv.AddSession(ctx, tab.App, tab.Session, tab.WorkingDir, tab.Cleanup)
+		m.ensureTab(id)
+	}
+	if m.instanceActiveID != "" && m.instanceActiveID != initialTabID {
+		m.pendingActiveTab = m.instanceActiveID
 	}
 }
 
@@ -87,7 +109,7 @@ func (m *appModel) restoreTabs(
 	initialApp *app.App,
 	initialTabID, initialWorkingDir string,
 ) {
-	if ts == nil {
+	if ts == nil || m.explicitSession || m.isolateTabState {
 		return
 	}
 

@@ -1,6 +1,7 @@
 package config
 
 import (
+	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -20,6 +21,34 @@ import (
 // hooks exist.
 func LoadHookDropIns() *latest.HooksConfig {
 	return loadHookDropIns(filepath.Join(paths.GetConfigDir(), "hooks.d"))
+}
+
+// LoadHookDropInsStrict rejects unreadable or invalid drop-ins instead of skipping them.
+func LoadHookDropInsStrict() (*latest.HooksConfig, error) {
+	return loadHookDropInsStrict(filepath.Join(paths.GetConfigDir(), "hooks.d"))
+}
+
+func loadHookDropInsStrict(dir string) (*latest.HooksConfig, error) {
+	entries, err := os.ReadDir(dir)
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("reading hook drop-ins: %w", err)
+	}
+	var merged *latest.HooksConfig
+	for _, entry := range entries {
+		if entry.IsDir() || (filepath.Ext(entry.Name()) != ".yaml" && filepath.Ext(entry.Name()) != ".yml") {
+			continue
+		}
+		path := filepath.Join(dir, entry.Name())
+		hooks, err := readHookDropIn(path)
+		if err != nil {
+			return nil, fmt.Errorf("invalid hook drop-in %s: %w", path, err)
+		}
+		merged = MergeHooks(merged, hooks)
+	}
+	return merged, nil
 }
 
 func loadHookDropIns(dir string) *latest.HooksConfig {
