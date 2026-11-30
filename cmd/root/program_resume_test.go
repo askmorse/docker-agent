@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	goruntime "runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -16,6 +17,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/docker/docker-agent/pkg/environment"
+	"github.com/docker/docker-agent/pkg/paths"
 	"github.com/docker/docker-agent/pkg/programresume"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/tui"
@@ -36,11 +38,7 @@ func testResumeDataDir(t *testing.T) string {
 func newTestResumeReporter(t *testing.T, ctx context.Context, out *bytes.Buffer) (*resumeReporter, *programresume.InstanceStore, string) {
 	t.Helper()
 	dataDir := testResumeDataDir(t)
-	instStore, err := programresume.OpenInstanceStore(dataDir)
-	if err != nil {
-		t.Skipf("instance store unsupported on this build/platform: %v", err)
-	}
-	t.Cleanup(func() { require.NoError(t, instStore.Close()) })
+	instStore := requireTestInstanceStore(t, dataDir)
 
 	agent := filepath.Join(dataDir, "agent.yaml")
 	require.NoError(t, os.WriteFile(agent, []byte("agents:\n  root:\n    model: openai/gpt-4o\n"), 0o600))
@@ -570,4 +568,162 @@ func TestResumeQueuedForceSurvivesRepeatedUpdates(t *testing.T) {
 		defer r.mu.Unlock()
 		return !r.checking && strings.Count(out.String(), "\x1b]7577;") == 2
 	}, time.Second, time.Millisecond)
+}
+
+func TestResolveResumeAgentRejectsBuiltinsAliasesAndRemoteRefs(t *testing.T) {
+	configDir := t.TempDir()
+	oldConfigDir := paths.GetConfigDir()
+	paths.SetConfigDir(configDir)
+	t.Cleanup(func() { paths.SetConfigDir(oldConfigDir) })
+
+	workDir := t.TempDir()
+	t.Chdir(workDir)
+
+	// Create local files whose names collide with a built-in agent and a user alias.
+	require.NoError(t, os.WriteFile(filepath.Join(workDir, "minimal"), []byte("agents:\n  root:\n    model: openai/gpt-4o\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(workDir, "myalias"), []byte("agents:\n  root:\n    model: openai/gpt-4o\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(workDir, "local.yaml"), []byte("agents:\n  root:\n    model: openai/gpt-4o\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(configDir, "config.yaml"), []byte("aliases:\n  myalias:\n    path: default\n"), 0o600))
+
+	_, _, ok := resolveResumeAgent("minimal")
+	assert.False(t, ok, "bare built-in name must not be treated as a local file")
+
+	_, _, ok = resolveResumeAgent("myalias")
+	assert.False(t, ok, "bare alias name must not be treated as a local file")
+
+	_, _, ok = resolveResumeAgent("https://example.com/agent.yaml")
+	assert.False(t, ok, "URL reference must not be treated as a local file")
+
+	absPath, canonical, ok := resolveResumeAgent("./minimal")
+	assert.True(t, ok, "explicit relative path bypasses built-in lookup")
+	assert.True(t, filepath.IsAbs(absPath))
+	assert.True(t, filepath.IsAbs(canonical))
+
+	absPath, canonical, ok = resolveResumeAgent("local.yaml")
+	assert.True(t, ok)
+	assert.Equal(t, filepath.Join(workDir, "local.yaml"), absPath)
+	assert.NotEmpty(t, canonical)
+}
+
+type blockingResumeWriter struct {
+	mu      sync.Mutex
+	buf     bytes.Buffer
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (w *blockingResumeWriter) Write(p []byte) (int, error) {
+	w.once.Do(func() {
+		close(w.started)
+		<-w.release
+	})
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.Write(p)
+}
+
+func (w *blockingResumeWriter) String() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.String()
+}
+
+func TestResumeReporterUpdateDoesNotBlockOnSlowIO(t *testing.T) {
+	var unused bytes.Buffer
+	r, instStore, dir := newTestResumeReporter(t, t.Context(), &unused)
+	writer := &blockingResumeWriter{started: make(chan struct{}), release: make(chan struct{})}
+	r.out = writer
+
+	store := session.NewInMemorySessionStore()
+	t.Cleanup(func() { require.NoError(t, store.Close()) })
+	sess := session.New(session.WithWorkingDir(dir))
+	require.NoError(t, store.AddSession(t.Context(), sess))
+
+	r.update(singleTabSnapshot(store, sess, false))
+	select {
+	case <-writer.started:
+	case <-time.After(time.Second):
+		t.Fatal("writer did not start")
+	}
+
+	// While stdout write is blocked, invalidation via update() must return immediately
+	// without waiting for I/O on the UI goroutine.
+	done := make(chan struct{})
+	go func() {
+		r.update(singleTabSnapshot(store, sess, true))
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(200 * time.Millisecond):
+		close(writer.release)
+		t.Fatal("update blocked while reporter I/O was in flight")
+	}
+
+	close(writer.release)
+	require.Eventually(t, func() bool {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		return !r.checking
+	}, time.Second, time.Millisecond)
+
+	assert.Contains(t, writer.String(), "clear=1")
+	_, err := instStore.Load(r.instanceID)
+	require.ErrorIs(t, err, os.ErrNotExist)
+}
+
+func TestResumedReporterClearsInheritedStateBeforeFirstLookup(t *testing.T) {
+	saveInherited := func(t *testing.T, r *resumeReporter, instStore *programresume.InstanceStore, dir, sessID string) {
+		t.Helper()
+		canon, err := filepath.EvalSymlinks(dir)
+		require.NoError(t, err)
+		require.NoError(t, instStore.Save(r.instanceID, programresume.Instance{
+			Version:        programresume.Version(),
+			Agent:          r.agent,
+			AgentCanonical: r.agentCanonical,
+			ConfigDir:      r.configDir,
+			DataDir:        r.dataDir,
+			SessionDB:      r.sessionDB,
+			Active:         sessID,
+			Tabs:           []programresume.Tab{{SessionID: sessID, WorkingDir: dir, Canonical: canon}},
+		}))
+		r.hasPersistedState = true
+		r.hasTerminalReport = true
+	}
+
+	t.Run("intentional clear before first lookup", func(t *testing.T) {
+		var out bytes.Buffer
+		r, instStore, dir := newTestResumeReporter(t, t.Context(), &out)
+		saveInherited(t, r, instStore, dir, "tab-1")
+
+		r.clear()
+		assert.Contains(t, out.String(), "clear=1")
+		_, err := instStore.Load(r.instanceID)
+		require.ErrorIs(t, err, os.ErrNotExist)
+	})
+
+	t.Run("invalid update before first lookup", func(t *testing.T) {
+		var out bytes.Buffer
+		r, instStore, dir := newTestResumeReporter(t, t.Context(), &out)
+		saveInherited(t, r, instStore, dir, "tab-1")
+
+		updateResumeAndWait(t, r, tui.ProgramResumeSnapshot{ActiveIndex: -1})
+		assert.Contains(t, out.String(), "clear=1")
+		_, err := instStore.Load(r.instanceID)
+		require.ErrorIs(t, err, os.ErrNotExist)
+	})
+
+	t.Run("shutdown cancellation preserves inherited state", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		var out bytes.Buffer
+		r, instStore, dir := newTestResumeReporter(t, ctx, &out)
+		saveInherited(t, r, instStore, dir, "tab-1")
+
+		cancel()
+		r.clear()
+		assert.Empty(t, out.String())
+		_, err := instStore.Load(r.instanceID)
+		require.NoError(t, err)
+	})
 }

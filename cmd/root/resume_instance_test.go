@@ -2,6 +2,7 @@ package root
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"fmt"
 	"os"
@@ -9,18 +10,22 @@ import (
 	"testing"
 	"time"
 
+	tea "charm.land/bubbletea/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/docker/docker-agent/pkg/api"
 	"github.com/docker/docker-agent/pkg/app"
 	"github.com/docker/docker-agent/pkg/environment"
 	"github.com/docker/docker-agent/pkg/paths"
 	"github.com/docker/docker-agent/pkg/permissions"
 	"github.com/docker/docker-agent/pkg/programresume"
 	"github.com/docker/docker-agent/pkg/runtime"
+	"github.com/docker/docker-agent/pkg/server"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/session/sqlitestore"
 	"github.com/docker/docker-agent/pkg/tui"
+	msgtypes "github.com/docker/docker-agent/pkg/tui/messages"
 	"github.com/docker/docker-agent/pkg/tui/service/tuistate"
 )
 
@@ -29,11 +34,7 @@ func TestResumeInstanceEndToEndMultiTabRestore(t *testing.T) {
 		t.Setenv(envVar, "")
 	}
 	dataDir := testResumeDataDir(t)
-	instStore, err := programresume.OpenInstanceStore(dataDir)
-	if err != nil {
-		t.Skipf("instance store unsupported on this build/platform: %v", err)
-	}
-	t.Cleanup(func() { require.NoError(t, instStore.Close()) })
+	instStore := requireTestInstanceStore(t, dataDir)
 
 	// Set up isolated configDir with custom gateway, global permissions, and hook drop-in.
 	configDir := t.TempDir()
@@ -253,11 +254,7 @@ func TestResumeInstanceValidationRejectsInvalidInvocations(t *testing.T) {
 
 func TestResumeInstanceFailsClosedOnBadHooksOrWorkspacePolicy(t *testing.T) {
 	dataDir := testResumeDataDir(t)
-	instStore, err := programresume.OpenInstanceStore(dataDir)
-	if err != nil {
-		t.Skipf("instance store unsupported on this build/platform: %v", err)
-	}
-	t.Cleanup(func() { require.NoError(t, instStore.Close()) })
+	instStore := requireTestInstanceStore(t, dataDir)
 
 	oldDataDir := paths.GetDataDir()
 	oldConfigDir := paths.GetConfigDir()
@@ -323,4 +320,174 @@ func TestOrdinaryExplicitSessionIDBehaviorUnchanged(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, rt.Close()) })
 	assert.Equal(t, "caller-owned-id", sess.ID)
+}
+
+func TestResumeInstanceIgnoresAliasAndRejectsRuntimeSandbox(t *testing.T) {
+	for _, envVar := range []string{envModelsGateway, cagentEnvModelsGateway, envDefaultModel, cagentEnvDefaultModel} {
+		t.Setenv(envVar, "")
+	}
+	dataDir := testResumeDataDir(t)
+	instStore := requireTestInstanceStore(t, dataDir)
+
+	oldDataDir := paths.GetDataDir()
+	oldConfigDir := paths.GetConfigDir()
+	paths.SetDataDir(dataDir)
+	t.Cleanup(func() {
+		paths.SetDataDir(oldDataDir)
+		paths.SetConfigDir(oldConfigDir)
+	})
+
+	configDir := t.TempDir()
+	workDir := t.TempDir()
+	canonWork, err := filepath.EvalSymlinks(workDir)
+	require.NoError(t, err)
+
+	agentPath := filepath.Join(dataDir, "agent.yaml")
+	require.NoError(t, os.WriteFile(agentPath, []byte(fmt.Sprintf(cliRuntimeConfigYAML, "http://127.0.0.1:9999")), 0o600))
+	agentCanon, err := filepath.EvalSymlinks(agentPath)
+	require.NoError(t, err)
+
+	// Register an alias keyed by the saved agent file path pointing to a missing target.
+	// --resume-instance must load the verified local file directly instead of following the alias.
+	require.NoError(t, os.WriteFile(filepath.Join(configDir, "config.yaml"), []byte(fmt.Sprintf("aliases:\n  %q:\n    path: %q\n", agentPath, filepath.Join(dataDir, "does-not-exist.yaml"))), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(configDir, ".env"), []byte("CLI_RUNTIME_TEST_TOKEN=test-token\nOPENAI_API_KEY=test-key\n"), 0o600))
+
+	sessionDB := filepath.Join(dataDir, "session.db")
+	dbStore, err := sqlitestore.New(t.Context(), sessionDB)
+	require.NoError(t, err)
+	sess := session.New(session.WithID("alias-test"), session.WithWorkingDir(workDir))
+	require.NoError(t, dbStore.AddSession(t.Context(), sess))
+	require.NoError(t, dbStore.Close())
+
+	id, err := programresume.NewInstanceID()
+	require.NoError(t, err)
+	state := programresume.Instance{
+		Version:        programresume.Version(),
+		Agent:          agentPath,
+		AgentCanonical: agentCanon,
+		ConfigDir:      configDir,
+		DataDir:        dataDir,
+		SessionDB:      sessionDB,
+		Active:         sess.ID,
+		Tabs:           []programresume.Tab{{SessionID: sess.ID, WorkingDir: workDir, Canonical: canonWork}},
+	}
+	require.NoError(t, instStore.Save(id, state))
+
+	f := &runExecFlags{resumeInstanceID: id}
+	prepared, err := f.prepareResumeInstance(t.Context())
+	require.NoError(t, err)
+	_ = prepared.instanceStore.Close()
+	prepared.cleanupAll()
+
+	// Enabling runtime.sandbox on the local agent file must fail closed on resume.
+	sandboxYAML := "agents:\n  root:\n    model: openai/gpt-4o\nruntime:\n  sandbox: true\n"
+	require.NoError(t, os.WriteFile(agentPath, []byte(sandboxYAML), 0o600))
+	_, err = f.prepareResumeInstance(t.Context())
+	require.ErrorContains(t, err, "runtime.sandbox")
+}
+
+func TestResumeInstanceWiresRecallCoordinatorForAllTabs(t *testing.T) {
+	for _, envVar := range []string{envModelsGateway, cagentEnvModelsGateway, envDefaultModel, cagentEnvDefaultModel} {
+		t.Setenv(envVar, "")
+	}
+	dataDir := testResumeDataDir(t)
+	instStore := requireTestInstanceStore(t, dataDir)
+
+	oldDataDir := paths.GetDataDir()
+	oldConfigDir := paths.GetConfigDir()
+	paths.SetDataDir(dataDir)
+	t.Cleanup(func() {
+		paths.SetDataDir(oldDataDir)
+		paths.SetConfigDir(oldConfigDir)
+	})
+
+	configDir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(configDir, ".env"), []byte("CLI_RUNTIME_TEST_TOKEN=test-token\nOPENAI_API_KEY=test-key\n"), 0o600))
+	dirA, dirB := t.TempDir(), t.TempDir()
+	canonA, err := filepath.EvalSymlinks(dirA)
+	require.NoError(t, err)
+	canonB, err := filepath.EvalSymlinks(dirB)
+	require.NoError(t, err)
+
+	agentPath := filepath.Join(dataDir, "agent.yaml")
+	require.NoError(t, os.WriteFile(agentPath, []byte(fmt.Sprintf(cliRuntimeConfigYAML, "http://127.0.0.1:9999")), 0o600))
+	agentCanon, err := filepath.EvalSymlinks(agentPath)
+	require.NoError(t, err)
+
+	sessionDB := filepath.Join(dataDir, "session.db")
+	dbStore, err := sqlitestore.New(t.Context(), sessionDB)
+	require.NoError(t, err)
+	sessA := session.New(session.WithID("tab-a"), session.WithWorkingDir(dirA))
+	sessB := session.New(session.WithID("tab-b"), session.WithWorkingDir(dirB))
+	require.NoError(t, dbStore.AddSession(t.Context(), sessA))
+	require.NoError(t, dbStore.AddSession(t.Context(), sessB))
+	require.NoError(t, dbStore.Close())
+
+	id, err := programresume.NewInstanceID()
+	require.NoError(t, err)
+	require.NoError(t, instStore.Save(id, programresume.Instance{
+		Version:        programresume.Version(),
+		Agent:          agentPath,
+		AgentCanonical: agentCanon,
+		ConfigDir:      configDir,
+		DataDir:        dataDir,
+		SessionDB:      sessionDB,
+		Active:         sessB.ID,
+		Tabs: []programresume.Tab{
+			{SessionID: sessA.ID, WorkingDir: dirA, Canonical: canonA},
+			{SessionID: sessB.ID, WorkingDir: dirB, Canonical: canonB},
+		},
+	}))
+
+	// Attach a SessionManager so we can observe recallCoordinatorOpt registration
+	// on both the initial tab and restored background tabs.
+	smStore, err := sqlitestore.New(t.Context(), sessionDB)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, smStore.Close()) })
+	sm := server.NewSessionManager(t.Context(), nil, smStore, 0, nil)
+
+	f := &runExecFlags{resumeInstanceID: id, listenSM: sm}
+	prepared, err := f.prepareResumeInstance(t.Context())
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_ = prepared.instanceStore.Close()
+		prepared.cleanupAll()
+	})
+
+	initialApp := app.New(t.Context(), prepared.initialRT, prepared.initialSess, prepared.initialAppOpts...)
+	require.Len(t, prepared.extraTabs, 1)
+
+	assert.True(t, sm.HasEventSource(sessA.ID))
+	assert.True(t, sm.HasEventSource(sessB.ID))
+
+	for _, tc := range []struct {
+		id  string
+		app *app.App
+	}{
+		{sessA.ID, initialApp},
+		{sessB.ID, prepared.extraTabs[0].App},
+	} {
+		events := make(chan tea.Msg, 1)
+		subCtx, cancel := context.WithCancel(t.Context())
+		go tc.app.SubscribeWith(subCtx, func(msg tea.Msg) {
+			if _, ok := msg.(msgtypes.SendMsg); ok {
+				select {
+				case events <- msg:
+				default:
+				}
+				cancel()
+			}
+		})
+		_, _, err := sm.FollowUpSession(t.Context(), tc.id, []api.Message{{Content: "wake " + tc.id}}, "")
+		require.NoError(t, err)
+		select {
+		case msg := <-events:
+			sendMsg, ok := msg.(msgtypes.SendMsg)
+			require.True(t, ok)
+			assert.Equal(t, "wake "+tc.id, sendMsg.Content)
+		case <-time.After(2 * time.Second):
+			cancel()
+			t.Fatalf("timed out waiting for recall injection on tab %s", tc.id)
+		}
+	}
 }

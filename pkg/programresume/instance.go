@@ -186,7 +186,13 @@ func (s *InstanceStore) Save(id string, state Instance) error {
 		return err
 	}
 	defer func() { _ = s.root.Remove(tmp) }()
-	_, err = f.Write(data)
+	info, err := f.Stat()
+	if err == nil {
+		err = verifyPrivateFile(f, info)
+	}
+	if err == nil {
+		_, err = f.Write(data)
+	}
 	if err == nil {
 		err = f.Sync()
 	}

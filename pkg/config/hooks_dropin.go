@@ -1,6 +1,7 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -29,10 +30,19 @@ func LoadHookDropInsStrict() (*latest.HooksConfig, error) {
 }
 
 func loadHookDropInsStrict(dir string) (*latest.HooksConfig, error) {
-	entries, err := os.ReadDir(dir)
-	if os.IsNotExist(err) {
+	if _, err := os.Lstat(dir); errors.Is(err, os.ErrNotExist) {
 		return nil, nil
+	} else if err != nil {
+		return nil, fmt.Errorf("reading hook drop-ins: %w", err)
 	}
+	info, err := os.Stat(dir)
+	if err != nil {
+		return nil, fmt.Errorf("reading hook drop-ins: %w", err)
+	}
+	if !info.IsDir() {
+		return nil, fmt.Errorf("reading hook drop-ins: %s is not a directory", dir)
+	}
+	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return nil, fmt.Errorf("reading hook drop-ins: %w", err)
 	}

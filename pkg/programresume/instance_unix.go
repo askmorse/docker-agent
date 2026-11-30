@@ -211,7 +211,7 @@ func checkTrustedFD(fd int, st *unix.Stat_t, ownerOnly, private bool) error {
 	if private && st.Mode&0o077 != 0 {
 		return errors.New("unsafe instance state directory")
 	}
-	return verifyNoGrantingACL(fd)
+	return verifyNoGrantingACL(fd, private)
 }
 
 func verifyPrivateFile(f *os.File, info os.FileInfo) error {
@@ -219,5 +219,5 @@ func verifyPrivateFile(f *os.File, info os.FileInfo) error {
 	if !ok || !info.Mode().IsRegular() || int64(stat.Uid) != int64(os.Geteuid()) || info.Mode().Perm()&0o077 != 0 || info.Size() > maxInstanceBytes {
 		return errors.New("unsafe instance state file")
 	}
-	return verifyNoGrantingACL(int(f.Fd()))
+	return verifyNoGrantingACL(int(f.Fd()), true)
 }

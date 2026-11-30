@@ -80,6 +80,13 @@ func resumeWorkspacePolicy(dirs ...string) error {
 		if !filepath.IsAbs(dir) {
 			return errors.New("resume workspace must be absolute")
 		}
+		info, err := os.Stat(dir)
+		if err != nil {
+			return fmt.Errorf("checking workspace policy %s: %w", dir, err)
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("checking workspace policy %s: not a directory", dir)
+		}
 		for {
 			candidate := filepath.Join(dir, ".agentsignore")
 			_, err := os.Lstat(candidate)

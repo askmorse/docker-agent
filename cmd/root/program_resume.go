@@ -22,6 +22,8 @@ import (
 	"github.com/docker/docker-agent/pkg/app"
 	"github.com/docker/docker-agent/pkg/cli"
 	"github.com/docker/docker-agent/pkg/config"
+	"github.com/docker/docker-agent/pkg/config/hcl"
+	"github.com/docker/docker-agent/pkg/config/legacy"
 	"github.com/docker/docker-agent/pkg/config/sources"
 	"github.com/docker/docker-agent/pkg/hooks/builtins"
 	pathx "github.com/docker/docker-agent/pkg/path"
@@ -56,21 +58,29 @@ type resumeReporter struct {
 	configDir      string
 	dataDir        string
 	sessionDB      string
-	store          *programresume.InstanceStore
 	out            io.Writer
 
-	mu               sync.Mutex
-	last             string
-	lastStateJSON    string
-	pinnedCWDs       map[string]string
-	lastCheck        time.Time
-	lastCheckedKey   string
-	force            bool
-	current          string
-	generation       uint64
-	activeGeneration uint64
-	checking         bool
-	wanted           *resumeLookup
+	// ioMu serializes persistence and stdout writes; never acquire ioMu while holding mu.
+	ioMu sync.Mutex
+	wg   sync.WaitGroup
+
+	// mu protects in-memory coordination fields only and is never held across I/O.
+	mu                sync.Mutex
+	store             *programresume.InstanceStore
+	last              string
+	lastStateJSON     string
+	hasPersistedState bool
+	hasTerminalReport bool
+	pinnedCWDs        map[string]string
+	lastCheck         time.Time
+	lastCheckedKey    string
+	force             bool
+	current           string
+	generation        uint64
+	activeGeneration  uint64
+	checking          bool
+	closed            bool
+	wanted            *resumeLookup
 }
 
 func programResumeFromContext(ctx context.Context) *resumeReporter {
@@ -153,10 +163,16 @@ func (f *runExecFlags) withProgramResume(ctx context.Context, cmd *cobra.Command
 }
 
 func resolveResumeAgent(arg string) (absPath, canonicalPath string, ok bool) {
-	if arg == "" {
+	if arg == "" || slices.Contains(sources.BuiltinAgentNames(), arg) || config.IsOCIReference(arg) || config.IsURLReference(arg) {
 		return "", "", false
 	}
-	var err error
+	userCfg, err := userconfig.Load()
+	if err != nil {
+		return "", "", false
+	}
+	if _, isAlias := userCfg.GetAlias(arg); isAlias {
+		return "", "", false
+	}
 	absPath = arg
 	if !filepath.IsAbs(absPath) {
 		absPath, err = filepath.Abs(absPath)
@@ -176,20 +192,35 @@ func resolveResumeAgent(arg string) (absPath, canonicalPath string, ok bool) {
 }
 
 func (r *resumeReporter) openStore() error {
+	r.ioMu.Lock()
+	defer r.ioMu.Unlock()
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	if r.store != nil {
+		r.mu.Unlock()
 		return nil
 	}
+	r.mu.Unlock()
 	store, err := programresume.OpenInstanceStore(r.dataDir)
 	if err != nil {
 		return err
 	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	r.store = store
 	return nil
 }
 
 func (r *resumeReporter) closeStore() {
+	r.mu.Lock()
+	r.closed = true
+	r.generation++
+	r.wanted = nil
+	r.mu.Unlock()
+
+	r.wg.Wait()
+
+	r.ioMu.Lock()
+	defer r.ioMu.Unlock()
 	r.mu.Lock()
 	store := r.store
 	r.store = nil
@@ -257,6 +288,7 @@ type resumeLookup struct {
 	snapshot   tui.ProgramResumeSnapshot
 	generation uint64
 	force      bool
+	invalidate bool
 }
 
 func snapshotKey(command []string, instanceID string, snapshot tui.ProgramResumeSnapshot) string {
@@ -285,33 +317,25 @@ func snapshotKey(command []string, instanceID string, snapshot tui.ProgramResume
 	return b.String()
 }
 
-// update snapshots UI-owned tab state and delegates persistence and filesystem I/O.
+// update snapshots UI-owned tab state and delegates persistence and terminal I/O
+// to a background worker so UI updates never block on fsync or stdout writes.
 func (r *resumeReporter) update(snapshot tui.ProgramResumeSnapshot) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.ctx.Err() != nil {
+	if r.ctx.Err() != nil || r.closed {
 		return
 	}
 	if len(snapshot.Tabs) == 0 || snapshot.ActiveIndex < 0 || snapshot.ActiveIndex >= len(snapshot.Tabs) {
-		r.current = ""
-		r.generation++
-		r.wanted = nil
-		r.invalidateLocked()
+		r.queueInvalidationLocked()
 		return
 	}
 	active := snapshot.Tabs[snapshot.ActiveIndex]
 	if active.Pending || active.SessionID == "" || active.Store == nil {
-		r.current = ""
-		r.generation++
-		r.wanted = nil
-		r.invalidateLocked()
+		r.queueInvalidationLocked()
 		return
 	}
 	if _, ok := active.Store.(session.ResumeMetadataStore); !ok {
-		r.current = ""
-		r.generation++
-		r.wanted = nil
-		r.invalidateLocked()
+		r.queueInvalidationLocked()
 		return
 	}
 	key := snapshotKey(r.command, r.instanceID, snapshot)
@@ -325,25 +349,44 @@ func (r *resumeReporter) update(snapshot tui.ProgramResumeSnapshot) {
 	if r.checking {
 		// Keep the latest state only; the worker never applies stale results.
 		if job.generation != r.activeGeneration || job.force {
-			if r.wanted != nil && r.wanted.key == job.key && r.wanted.generation == job.generation {
+			if r.wanted != nil && !r.wanted.invalidate && r.wanted.key == job.key && r.wanted.generation == job.generation {
 				job.force = job.force || r.wanted.force
 			}
 			r.wanted = job
 		}
 		return
 	}
-	r.startLookupLocked(job)
+	r.startWorkerLocked(job)
 }
 
-func (r *resumeReporter) startLookupLocked(job *resumeLookup) {
-	if job.key == r.lastCheckedKey && !job.force && time.Since(r.lastCheck) < time.Second {
+func (r *resumeReporter) queueInvalidationLocked() {
+	r.current = ""
+	r.lastCheckedKey = ""
+	r.generation++
+	r.wanted = nil
+	if !r.hasPersistedState && !r.hasTerminalReport && !r.checking {
 		return
 	}
-	r.lastCheck = time.Now()
-	r.lastCheckedKey = job.key
+	job := &resumeLookup{generation: r.generation, invalidate: true}
+	if r.checking {
+		r.wanted = job
+		return
+	}
+	r.startWorkerLocked(job)
+}
+
+func (r *resumeReporter) startWorkerLocked(job *resumeLookup) {
+	if !job.invalidate {
+		if job.key == r.lastCheckedKey && !job.force && time.Since(r.lastCheck) < time.Second {
+			return
+		}
+		r.lastCheck = time.Now()
+		r.lastCheckedKey = job.key
+	}
 	r.checking = true
 	r.activeGeneration = job.generation
-	go r.lookup(job)
+	r.wg.Add(1)
+	go r.runWorker(job)
 }
 
 func (r *resumeReporter) resolveSnapshotTabs(snapshot tui.ProgramResumeSnapshot) ([]programresume.Tab, string, string, error) {
@@ -422,69 +465,144 @@ func (r *resumeReporter) resolveSnapshotTabs(snapshot tui.ProgramResumeSnapshot)
 	return tabs, activeID, activeCanonical, nil
 }
 
-func (r *resumeReporter) lookup(job *resumeLookup) {
+func (r *resumeReporter) runWorker(job *resumeLookup) {
+	defer r.wg.Done()
+	for job != nil {
+		r.executeJob(job)
+
+		r.mu.Lock()
+		if r.ctx.Err() != nil || r.closed || r.wanted == nil {
+			r.checking = false
+			r.mu.Unlock()
+			return
+		}
+		next := r.wanted
+		r.wanted = nil
+		if !next.invalidate {
+			if next.key == r.lastCheckedKey && !next.force && time.Since(r.lastCheck) < time.Second {
+				r.checking = false
+				r.mu.Unlock()
+				return
+			}
+			r.lastCheck = time.Now()
+			r.lastCheckedKey = next.key
+		}
+		r.activeGeneration = next.generation
+		r.mu.Unlock()
+		job = next
+	}
+}
+
+func (r *resumeReporter) executeJob(job *resumeLookup) {
+	if job.invalidate {
+		r.ioMu.Lock()
+		defer r.ioMu.Unlock()
+		r.mu.Lock()
+		if r.ctx.Err() != nil || r.closed || r.generation != job.generation {
+			r.mu.Unlock()
+			return
+		}
+		store := r.store
+		needDelete := r.hasPersistedState
+		needClear := r.hasTerminalReport
+		r.mu.Unlock()
+		r.performClearIO(store, needDelete, needClear)
+		return
+	}
+
 	tabs, activeID, activeCanonical, err := r.resolveSnapshotTabs(job.snapshot)
 
+	r.ioMu.Lock()
+	defer r.ioMu.Unlock()
+
 	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.checking = false
-	if r.ctx.Err() == nil && r.current == job.key && r.generation == job.generation {
-		if err == nil {
-			for _, tab := range tabs {
-				pinKey := tab.SessionID + "\x00" + tab.WorkingDir
-				if pinned, ok := r.pinnedCWDs[pinKey]; ok && tab.Canonical != pinned {
-					err = os.ErrInvalid
-					break
-				}
-			}
-		}
-		if err != nil {
-			r.invalidateLocked()
-		} else {
-			state := programresume.Instance{
-				Version:        programresume.Version(),
-				Agent:          r.agent,
-				AgentCanonical: r.agentCanonical,
-				ConfigDir:      r.configDir,
-				DataDir:        r.dataDir,
-				SessionDB:      r.sessionDB,
-				Tabs:           tabs,
-				Active:         activeID,
-			}
-			encoded, marshalErr := json.Marshal(state)
-			if marshalErr != nil {
-				r.invalidateLocked()
-			} else if stateJSON := string(encoded); stateJSON != r.lastStateJSON || job.force || r.last == "" {
-				if r.store == nil {
-					r.invalidateLocked()
-				} else if saveErr := r.store.Save(r.instanceID, state); saveErr != nil {
-					r.invalidateLocked()
-				} else {
-					report := programresume.Report(r.token, os.Getpid(), time.Now(), r.command, activeCanonical)
-					if report == "" {
-						_ = r.store.Delete(r.instanceID)
-						r.invalidateLocked()
-					} else if n, writeErr := io.WriteString(r.out, report); writeErr != nil || n != len(report) {
-						_ = r.store.Delete(r.instanceID)
-						r.invalidateLocked()
-					} else {
-						r.last = job.key
-						r.lastStateJSON = stateJSON
-						if r.pinnedCWDs == nil {
-							r.pinnedCWDs = make(map[string]string)
-						}
-						for _, tab := range tabs {
-							r.pinnedCWDs[tab.SessionID+"\x00"+tab.WorkingDir] = tab.Canonical
-						}
-					}
-				}
+	if r.ctx.Err() != nil || r.closed || r.current != job.key || r.generation != job.generation {
+		r.mu.Unlock()
+		return
+	}
+	if err == nil {
+		for _, tab := range tabs {
+			pinKey := tab.SessionID + "\x00" + tab.WorkingDir
+			if pinned, ok := r.pinnedCWDs[pinKey]; ok && tab.Canonical != pinned {
+				err = os.ErrInvalid
+				break
 			}
 		}
 	}
-	if r.ctx.Err() == nil && r.wanted != nil {
-		next := r.wanted
-		r.wanted = nil
-		r.startLookupLocked(next)
+	store := r.store
+	needDelete := r.hasPersistedState
+	needClear := r.hasTerminalReport
+	if err != nil {
+		r.mu.Unlock()
+		r.performClearIO(store, needDelete, needClear)
+		return
+	}
+	state := programresume.Instance{
+		Version:        programresume.Version(),
+		Agent:          r.agent,
+		AgentCanonical: r.agentCanonical,
+		ConfigDir:      r.configDir,
+		DataDir:        r.dataDir,
+		SessionDB:      r.sessionDB,
+		Tabs:           tabs,
+		Active:         activeID,
+	}
+	encoded, marshalErr := json.Marshal(state)
+	if marshalErr != nil {
+		r.mu.Unlock()
+		r.performClearIO(store, needDelete, needClear)
+		return
+	}
+	stateJSON := string(encoded)
+	if stateJSON == r.lastStateJSON && !job.force && r.last != "" {
+		r.mu.Unlock()
+		return
+	}
+	r.mu.Unlock()
+
+	if store == nil {
+		r.performClearIO(nil, false, needClear)
+		return
+	}
+	if saveErr := store.Save(r.instanceID, state); saveErr != nil {
+		if r.ctx.Err() == nil {
+			r.performClearIO(store, needDelete, needClear)
+		}
+		return
+	}
+
+	r.mu.Lock()
+	r.hasPersistedState = true
+	r.lastStateJSON = stateJSON
+	if r.ctx.Err() != nil || r.closed || r.generation != job.generation {
+		r.mu.Unlock()
+		return
+	}
+	r.mu.Unlock()
+
+	report := programresume.Report(r.token, os.Getpid(), time.Now(), r.command, activeCanonical)
+	if report == "" {
+		if r.ctx.Err() == nil {
+			r.performClearIO(store, true, needClear)
+		}
+		return
+	}
+	if n, writeErr := io.WriteString(r.out, report); writeErr != nil || n != len(report) {
+		if r.ctx.Err() == nil {
+			r.performClearIO(store, true, needClear)
+		}
+		return
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.hasTerminalReport = true
+	r.last = job.key
+	if r.pinnedCWDs == nil {
+		r.pinnedCWDs = make(map[string]string)
+	}
+	for _, tab := range tabs {
+		r.pinnedCWDs[tab.SessionID+"\x00"+tab.WorkingDir] = tab.Canonical
 	}
 }
 
@@ -495,34 +613,50 @@ func (r *resumeReporter) resumed() {
 	r.generation++
 }
 
-func (r *resumeReporter) invalidateLocked() {
-	if r.ctx.Err() == nil {
-		r.clearLocked()
-	}
-}
-
 func (r *resumeReporter) clear() {
 	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.ctx.Err() != nil {
+	if r.ctx.Err() != nil || r.closed {
+		r.mu.Unlock()
 		return
 	}
 	r.generation++
 	r.current = ""
 	r.wanted = nil
-	r.clearLocked()
-}
+	r.mu.Unlock()
 
-func (r *resumeReporter) clearLocked() {
-	if r.store != nil && r.lastStateJSON != "" {
-		_ = r.store.Delete(r.instanceID)
-		r.lastStateJSON = ""
-	}
-	if r.last == "" {
+	r.ioMu.Lock()
+	defer r.ioMu.Unlock()
+
+	r.mu.Lock()
+	if r.ctx.Err() != nil || r.closed {
+		r.mu.Unlock()
 		return
 	}
-	_, _ = io.WriteString(r.out, programresume.Clear(r.token, os.Getpid(), time.Now()))
-	r.last = ""
+	store := r.store
+	needDelete := r.hasPersistedState
+	needClear := r.hasTerminalReport
+	r.mu.Unlock()
+
+	r.performClearIO(store, needDelete, needClear)
+}
+
+func (r *resumeReporter) performClearIO(store *programresume.InstanceStore, needDelete, needClear bool) {
+	if needDelete && store != nil {
+		_ = store.Delete(r.instanceID)
+	}
+	if needClear {
+		_, _ = io.WriteString(r.out, programresume.Clear(r.token, os.Getpid(), time.Now()))
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if needDelete && store != nil {
+		r.hasPersistedState = false
+		r.lastStateJSON = ""
+	}
+	if needClear {
+		r.hasTerminalReport = false
+		r.last = ""
+	}
 }
 
 type preparedResumeInstance struct {
@@ -572,17 +706,19 @@ func (f *runExecFlags) runResumeInstance(ctx context.Context, cmd *cobra.Command
 	if programresume.ValidToken(token) && resumeTTYCheck() {
 		if executable, execErr := os.Executable(); execErr == nil && filepath.IsAbs(executable) {
 			reporter = &resumeReporter{
-				ctx:            ctx,
-				token:          token,
-				instanceID:     f.resumeInstanceID,
-				command:        buildResumeCommand(executable, prepared.state.DataDir, explicitDataDir, f.resumeInstanceID),
-				agent:          prepared.state.Agent,
-				agentCanonical: prepared.state.AgentCanonical,
-				configDir:      prepared.state.ConfigDir,
-				dataDir:        prepared.state.DataDir,
-				sessionDB:      prepared.state.SessionDB,
-				store:          prepared.instanceStore,
-				out:            os.Stdout,
+				ctx:               ctx,
+				token:             token,
+				instanceID:        f.resumeInstanceID,
+				command:           buildResumeCommand(executable, prepared.state.DataDir, explicitDataDir, f.resumeInstanceID),
+				agent:             prepared.state.Agent,
+				agentCanonical:    prepared.state.AgentCanonical,
+				configDir:         prepared.state.ConfigDir,
+				dataDir:           prepared.state.DataDir,
+				sessionDB:         prepared.state.SessionDB,
+				store:             prepared.instanceStore,
+				out:               os.Stdout,
+				hasPersistedState: true,
+				hasTerminalReport: true,
 			}
 			tuiOptions = append(tuiOptions, tui.WithProgramResume(reporter.update, reporter.clear, reporter.resumed))
 		}
@@ -663,9 +799,13 @@ func (f *runExecFlags) prepareResumeInstance(ctx context.Context) (*preparedResu
 	}
 
 	f.sessionDB = state.SessionDB
-	agentSource, err := sources.Resolve(state.Agent, f.runConfig.EnvProvider())
+	agentSource := hcl.NewSource(config.NewFileSource(state.Agent))
+	agentCfg, err := config.Load(ctx, agentSource, config.WithVersions(legacy.Register))
 	if err != nil {
-		return nil, fmt.Errorf("resolving resume agent: %w", err)
+		return nil, fmt.Errorf("loading resume agent config: %w", err)
+	}
+	if agentCfg.Runtime != nil && agentCfg.Runtime.Sandbox {
+		return nil, errors.New("--resume-instance cannot resume an agent configured with runtime.sandbox")
 	}
 	b := &localBackend{flags: f, agentSource: agentSource}
 	closeBackend := true
@@ -725,6 +865,9 @@ func (f *runExecFlags) prepareResumeInstance(ctx context.Context) (*preparedResu
 			if ctrl != nil {
 				initialAppOpts = append(initialAppOpts, app.WithSnapshotController(ctrl))
 			}
+			if coordinatorOpt := f.recallCoordinatorOpt(ctx, rt, sess); coordinatorOpt != nil {
+				initialAppOpts = append(initialAppOpts, coordinatorOpt)
+			}
 			continue
 		}
 
@@ -734,6 +877,9 @@ func (f *runExecFlags) prepareResumeInstance(ctx context.Context) (*preparedResu
 		}
 		if ctrl != nil {
 			tabAppOpts = append(tabAppOpts, app.WithSnapshotController(ctrl))
+		}
+		if coordinatorOpt := f.recallCoordinatorOpt(ctx, rt, sess); coordinatorOpt != nil {
+			tabAppOpts = append(tabAppOpts, coordinatorOpt)
 		}
 		extraTabs = append(extraTabs, tui.InstanceTab{
 			App:        app.New(ctx, rt, sess, tabAppOpts...),

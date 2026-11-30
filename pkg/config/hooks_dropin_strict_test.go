@@ -28,4 +28,10 @@ func TestLoadHookDropInsStrict(t *testing.T) {
 	require.NoError(t, os.WriteFile(file, nil, 0o600))
 	_, err = loadHookDropInsStrict(file)
 	require.Error(t, err)
+
+	dangling := filepath.Join(dir, "dangling-hooks")
+	if err := os.Symlink(filepath.Join(dir, "missing-target"), dangling); err == nil {
+		_, err = loadHookDropInsStrict(dangling)
+		require.Error(t, err)
+	}
 }

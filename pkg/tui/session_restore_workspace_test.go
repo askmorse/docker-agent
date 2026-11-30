@@ -10,8 +10,10 @@ import (
 
 	"github.com/docker/docker-agent/pkg/app"
 	"github.com/docker/docker-agent/pkg/paths"
+	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/tui/components/notification"
+	"github.com/docker/docker-agent/pkg/tui/dialog"
 	"github.com/docker/docker-agent/pkg/tui/service/supervisor"
 	"github.com/docker/docker-agent/pkg/tui/service/tuistate"
 )
@@ -113,5 +115,48 @@ func TestPendingTabWorkspaceFailureRetainsPreviousTab(t *testing.T) {
 	require.NotNil(t, m.tabs[otherID].pendingRestore)
 	assert.Equal(t, saved.ID, *m.tabs[otherID].pendingRestore)
 	assert.Same(t, placeholder, otherApp.Session())
+	assert.True(t, hasMsg[notification.ShowMsg](collectMsgs(cmd)))
+}
+
+func TestPendingTabWorkspaceFailureReplaysAttentionAndSyncsTabBar(t *testing.T) {
+	m := newTabLifecycleModel(t)
+	oldApp := m.application
+	oldTab := m.activeTab
+	oldID := m.supervisor.ActiveID()
+	store := session.NewInMemorySessionStore()
+	defer store.Close()
+
+	initDir, wrongDir, diffDir := t.TempDir(), t.TempDir(), t.TempDir()
+	saved := session.New(session.WithWorkingDir(diffDir))
+	require.NoError(t, store.AddSession(t.Context(), saved))
+	placeholder := session.New(session.WithWorkingDir(wrongDir))
+	otherApp := app.New(t.Context(), storeRuntime{store: store}, placeholder)
+
+	sv := supervisor.New(func(context.Context, string) (*app.App, *session.Session, func(), error) {
+		return nil, nil, nil, errors.New("workspace unavailable")
+	})
+	sv.AddSession(t.Context(), oldApp, oldApp.Session(), initDir, nil)
+	otherID := sv.AddSession(t.Context(), otherApp, placeholder, wrongDir, nil)
+	m.supervisor = sv
+	m.ensureTab(otherID).pendingRestore = new(saved.ID)
+	m.tabBar.SetWidth(120)
+	m.syncTabs()
+	beforeTabBarView := m.tabBar.View()
+
+	ev := &runtime.ElicitationRequestEvent{ElicitationID: "keep-me"}
+	dlg := &stubDialog{id: "pending-attention"}
+	_, _ = m.dialogMgr.Update(dialog.OpenDialogMsg{Model: dlg, OriginatingEvent: ev})
+	require.True(t, m.dialogMgr.Open())
+
+	_, cmd := m.handleSwitchTab(otherID)
+
+	assert.Equal(t, oldID, m.supervisor.ActiveID())
+	assert.Same(t, oldApp, m.application)
+	assert.Same(t, oldTab, m.activeTab)
+	assert.Equal(t, beforeTabBarView, m.tabBar.View())
+	assert.True(t, m.dialogMgr.Open(), "parked attention dialog must be replayed on rollback")
+	assert.Same(t, ev, m.dialogMgr.TopBackgroundEvent())
+	assert.Same(t, dlg, m.dialogMgr.TopDialog())
+	assert.Nil(t, oldTab.attentionDialogs)
 	assert.True(t, hasMsg[notification.ShowMsg](collectMsgs(cmd)))
 }

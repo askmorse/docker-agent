@@ -2271,7 +2271,8 @@ func (m *appModel) handleSwitchTab(sessionID string) (tea.Model, tea.Cmd) {
 					if previous := m.supervisor.SwitchTo(outgoingID); previous != nil {
 						m.application = previous.App
 					}
-					return m, tea.Batch(cmd, outgoing.editor.Focus())
+					m.syncTabs()
+					return m, tea.Batch(cmd, outgoing.editor.Focus(), m.replayPendingEvent(outgoingID))
 				}
 				tab.pendingRestore = nil
 				m.persistActiveTab(sess.ID)

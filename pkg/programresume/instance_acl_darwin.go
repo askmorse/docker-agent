@@ -51,7 +51,7 @@ import (
 
 const dirTraverseOpenFlags = unix.O_SEARCH | unix.O_DIRECTORY | unix.O_NOFOLLOW | unix.O_CLOEXEC
 
-func verifyNoGrantingACL(fd int) error {
+func verifyNoGrantingACL(fd int, _ bool) error {
 	switch rc := int(C.check_darwin_fd_acl(C.int(fd))); {
 	case rc == 0:
 		return nil
