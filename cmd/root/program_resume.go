@@ -48,6 +48,11 @@ var resumeTTYCheck = func() bool {
 	return isatty.IsTerminal(os.Stdin.Fd()) && isatty.IsTerminal(os.Stdout.Fd())
 }
 
+const (
+	defaultResumeThrottle     = time.Second
+	defaultResumeCloseTimeout = 2 * time.Second
+)
+
 type resumeReporter struct {
 	ctx            context.Context //nolint:containedctx // Reporter is scoped to this invocation.
 	token          string
@@ -59,10 +64,13 @@ type resumeReporter struct {
 	dataDir        string
 	sessionDB      string
 	out            io.Writer
+	throttleWindow time.Duration
+	closeTimeout   time.Duration
 
 	// ioMu serializes persistence and stdout writes; never acquire ioMu while holding mu.
-	ioMu sync.Mutex
-	wg   sync.WaitGroup
+	ioMu   sync.Mutex
+	pruned bool
+	wg     sync.WaitGroup
 
 	// mu protects in-memory coordination fields only and is never held across I/O.
 	mu                sync.Mutex
@@ -79,8 +87,11 @@ type resumeReporter struct {
 	generation        uint64
 	activeGeneration  uint64
 	checking          bool
+	cleared           bool
 	closed            bool
 	wanted            *resumeLookup
+	retryTimer        *time.Timer
+	stopCtxCancel     func() bool
 }
 
 func programResumeFromContext(ctx context.Context) *resumeReporter {
@@ -200,6 +211,9 @@ func (r *resumeReporter) openStore() error {
 		return nil
 	}
 	r.mu.Unlock()
+	if _, err := os.Lstat(r.dataDir); errors.Is(err, os.ErrNotExist) {
+		_ = os.MkdirAll(r.dataDir, 0o700)
+	}
 	store, err := programresume.OpenInstanceStore(r.dataDir)
 	if err != nil {
 		return err
@@ -212,19 +226,59 @@ func (r *resumeReporter) openStore() error {
 
 func (r *resumeReporter) closeStore() {
 	r.mu.Lock()
+	r.stopRetryTimerLocked()
+	if r.stopCtxCancel != nil {
+		r.stopCtxCancel()
+		r.stopCtxCancel = nil
+	}
+	store := r.store
+	cleared := r.cleared
+	timeout := r.closeTimeout
+	if timeout <= 0 {
+		timeout = defaultResumeCloseTimeout
+	}
+	r.mu.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		r.wg.Wait()
+		close(done)
+	}()
+	timedOut := false
+	select {
+	case <-done:
+	case <-time.After(timeout):
+		timedOut = true
+	}
+
+	r.mu.Lock()
 	r.closed = true
 	r.generation++
 	r.wanted = nil
 	r.mu.Unlock()
 
-	r.wg.Wait()
+	if timedOut {
+		// Stalled I/O (such as a wedged PTY): do not block shutdown on ioMu,
+		// still remove the instance file on intentional exit, and leave store
+		// open until process exit so the stalled worker never races Close.
+		if cleared && r.ctx.Err() == nil && store != nil {
+			_ = store.Delete(r.instanceID)
+		}
+		return
+	}
 
 	r.ioMu.Lock()
 	defer r.ioMu.Unlock()
 	r.mu.Lock()
-	store := r.store
+	store = r.store
 	r.store = nil
+	needDelete := r.cleared && r.ctx.Err() == nil && r.hasPersistedState
+	needClear := r.cleared && r.ctx.Err() == nil && r.hasTerminalReport
 	r.mu.Unlock()
+
+	if needDelete || needClear {
+		r.performClearIO(store, needDelete, needClear)
+	}
 	if store != nil {
 		_ = store.Close()
 	}
@@ -289,6 +343,20 @@ type resumeLookup struct {
 	generation uint64
 	force      bool
 	invalidate bool
+	finalClear bool
+}
+
+func writePermissionsKey(b *strings.Builder, p *session.PermissionsConfig) {
+	if p == nil {
+		return
+	}
+	for _, list := range [][]string{p.Allow, p.Ask, p.Deny} {
+		b.WriteByte('\x02')
+		for _, item := range list {
+			b.WriteString(item)
+			b.WriteByte('\x03')
+		}
+	}
 }
 
 func snapshotKey(command []string, instanceID string, snapshot tui.ProgramResumeSnapshot) string {
@@ -306,7 +374,7 @@ func snapshotKey(command []string, instanceID string, snapshot tui.ProgramResume
 		b.WriteByte('\x00')
 		b.WriteString(string(tab.Safety))
 		b.WriteByte('\x00')
-		b.WriteString(sessionPermissionsHash(tab.Permissions))
+		writePermissionsKey(&b, tab.Permissions)
 		b.WriteByte('\x00')
 		if tab.Pending {
 			b.WriteByte('1')
@@ -322,7 +390,7 @@ func snapshotKey(command []string, instanceID string, snapshot tui.ProgramResume
 func (r *resumeReporter) update(snapshot tui.ProgramResumeSnapshot) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.ctx.Err() != nil || r.closed {
+	if r.ctx.Err() != nil || r.closed || r.cleared {
 		return
 	}
 	if len(snapshot.Tabs) == 0 || snapshot.ActiveIndex < 0 || snapshot.ActiveIndex >= len(snapshot.Tabs) {
@@ -360,6 +428,7 @@ func (r *resumeReporter) update(snapshot tui.ProgramResumeSnapshot) {
 }
 
 func (r *resumeReporter) queueInvalidationLocked() {
+	r.stopRetryTimerLocked()
 	r.current = ""
 	r.lastCheckedKey = ""
 	r.generation++
@@ -375,13 +444,62 @@ func (r *resumeReporter) queueInvalidationLocked() {
 	r.startWorkerLocked(job)
 }
 
-func (r *resumeReporter) startWorkerLocked(job *resumeLookup) {
-	if !job.invalidate {
-		if job.key == r.lastCheckedKey && !job.force && time.Since(r.lastCheck) < time.Second {
+func (r *resumeReporter) throttleDuration() time.Duration {
+	if r.throttleWindow > 0 {
+		return r.throttleWindow
+	}
+	return defaultResumeThrottle
+}
+
+func (r *resumeReporter) stopRetryTimer() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.stopRetryTimerLocked()
+}
+
+func (r *resumeReporter) stopRetryTimerLocked() {
+	if r.retryTimer != nil {
+		r.retryTimer.Stop()
+		r.retryTimer = nil
+	}
+}
+
+func (r *resumeReporter) scheduleThrottleRetryLocked(job *resumeLookup, delay time.Duration) {
+	r.wanted = job
+	if r.stopCtxCancel == nil {
+		r.stopCtxCancel = context.AfterFunc(r.ctx, r.stopRetryTimer)
+	}
+	if r.retryTimer != nil {
+		r.retryTimer.Stop()
+	}
+	gen := job.generation
+	r.retryTimer = time.AfterFunc(delay, func() {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		r.retryTimer = nil
+		if r.ctx.Err() != nil || r.closed || r.cleared || r.checking || r.wanted == nil || r.wanted.generation != gen {
 			return
 		}
+		next := r.wanted
+		r.wanted = nil
+		r.startWorkerLocked(next)
+	})
+}
+
+func (r *resumeReporter) startWorkerLocked(job *resumeLookup) {
+	if !job.invalidate {
+		throttle := r.throttleDuration()
+		if job.key == r.lastCheckedKey && !job.force {
+			if elapsed := time.Since(r.lastCheck); elapsed < throttle {
+				r.scheduleThrottleRetryLocked(job, throttle-elapsed)
+				return
+			}
+		}
+		r.stopRetryTimerLocked()
 		r.lastCheck = time.Now()
 		r.lastCheckedKey = job.key
+	} else {
+		r.stopRetryTimerLocked()
 	}
 	r.checking = true
 	r.activeGeneration = job.generation
@@ -471,7 +589,7 @@ func (r *resumeReporter) runWorker(job *resumeLookup) {
 		r.executeJob(job)
 
 		r.mu.Lock()
-		if r.ctx.Err() != nil || r.closed || r.wanted == nil {
+		if r.ctx.Err() != nil || r.closed || r.wanted == nil || (r.cleared && !r.wanted.finalClear) {
 			r.checking = false
 			r.mu.Unlock()
 			return
@@ -479,13 +597,20 @@ func (r *resumeReporter) runWorker(job *resumeLookup) {
 		next := r.wanted
 		r.wanted = nil
 		if !next.invalidate {
-			if next.key == r.lastCheckedKey && !next.force && time.Since(r.lastCheck) < time.Second {
-				r.checking = false
-				r.mu.Unlock()
-				return
+			throttle := r.throttleDuration()
+			if next.key == r.lastCheckedKey && !next.force {
+				if elapsed := time.Since(r.lastCheck); elapsed < throttle {
+					r.checking = false
+					r.scheduleThrottleRetryLocked(next, throttle-elapsed)
+					r.mu.Unlock()
+					return
+				}
 			}
+			r.stopRetryTimerLocked()
 			r.lastCheck = time.Now()
 			r.lastCheckedKey = next.key
+		} else {
+			r.stopRetryTimerLocked()
 		}
 		r.activeGeneration = next.generation
 		r.mu.Unlock()
@@ -498,7 +623,7 @@ func (r *resumeReporter) executeJob(job *resumeLookup) {
 		r.ioMu.Lock()
 		defer r.ioMu.Unlock()
 		r.mu.Lock()
-		if r.ctx.Err() != nil || r.closed || r.generation != job.generation {
+		if r.ctx.Err() != nil || r.closed || (!job.finalClear && (r.cleared || r.generation != job.generation)) {
 			r.mu.Unlock()
 			return
 		}
@@ -516,7 +641,7 @@ func (r *resumeReporter) executeJob(job *resumeLookup) {
 	defer r.ioMu.Unlock()
 
 	r.mu.Lock()
-	if r.ctx.Err() != nil || r.closed || r.current != job.key || r.generation != job.generation {
+	if r.ctx.Err() != nil || r.closed || r.cleared || r.current != job.key || r.generation != job.generation {
 		r.mu.Unlock()
 		return
 	}
@@ -564,6 +689,10 @@ func (r *resumeReporter) executeJob(job *resumeLookup) {
 		r.performClearIO(nil, false, needClear)
 		return
 	}
+	if !r.pruned {
+		r.pruned = true
+		store.Prune(time.Now(), programresume.StaleInstanceMaxAge, r.instanceID)
+	}
 	if saveErr := store.Save(r.instanceID, state); saveErr != nil {
 		if r.ctx.Err() == nil {
 			r.performClearIO(store, needDelete, needClear)
@@ -574,7 +703,7 @@ func (r *resumeReporter) executeJob(job *resumeLookup) {
 	r.mu.Lock()
 	r.hasPersistedState = true
 	r.lastStateJSON = stateJSON
-	if r.ctx.Err() != nil || r.closed || r.generation != job.generation {
+	if r.ctx.Err() != nil || r.closed || r.cleared || r.generation != job.generation {
 		r.mu.Unlock()
 		return
 	}
@@ -613,31 +742,28 @@ func (r *resumeReporter) resumed() {
 	r.generation++
 }
 
+// clear marks the reporter intentionally exited and dispatches cleanup to the
+// background worker without blocking the Bubble Tea UI loop on I/O.
 func (r *resumeReporter) clear() {
 	r.mu.Lock()
-	if r.ctx.Err() != nil || r.closed {
-		r.mu.Unlock()
+	defer r.mu.Unlock()
+	if r.ctx.Err() != nil || r.closed || r.cleared {
 		return
 	}
+	r.cleared = true
 	r.generation++
 	r.current = ""
 	r.wanted = nil
-	r.mu.Unlock()
-
-	r.ioMu.Lock()
-	defer r.ioMu.Unlock()
-
-	r.mu.Lock()
-	if r.ctx.Err() != nil || r.closed {
-		r.mu.Unlock()
+	r.stopRetryTimerLocked()
+	if !r.hasPersistedState && !r.hasTerminalReport && !r.checking {
 		return
 	}
-	store := r.store
-	needDelete := r.hasPersistedState
-	needClear := r.hasTerminalReport
-	r.mu.Unlock()
-
-	r.performClearIO(store, needDelete, needClear)
+	job := &resumeLookup{generation: r.generation, invalidate: true, finalClear: true}
+	if r.checking {
+		r.wanted = job
+		return
+	}
+	r.startWorkerLocked(job)
 }
 
 func (r *resumeReporter) performClearIO(store *programresume.InstanceStore, needDelete, needClear bool) {
@@ -671,7 +797,7 @@ type preparedResumeInstance struct {
 	cleanupAll     func()
 }
 
-func (f *runExecFlags) validateResumeInstanceInvocation(ctx context.Context, cmd *cobra.Command, args []string, useTUI bool) error {
+func (f *runExecFlags) validateResumeInstanceInvocation(cmd *cobra.Command, args []string, useTUI bool) error {
 	if len(args) != 0 {
 		return errors.New("--resume-instance does not accept positional arguments")
 	}
@@ -683,9 +809,6 @@ func (f *runExecFlags) validateResumeInstanceInvocation(ctx context.Context, cmd
 	}
 	if !programresume.ValidInstanceID(f.resumeInstanceID) {
 		return errors.New("invalid --resume-instance ID")
-	}
-	if resumeEnvironmentChangesTarget(ctx, f) {
-		return errors.New("--resume-instance cannot run with model or models gateway environment overrides")
 	}
 	return nil
 }

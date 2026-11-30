@@ -10,6 +10,8 @@ import (
 	"github.com/docker/docker-agent/pkg/programresume"
 )
 
+const resumeInstanceStoreSupported = true
+
 func requireTestInstanceStore(t *testing.T, dataDir string) *programresume.InstanceStore {
 	t.Helper()
 	store, err := programresume.OpenInstanceStore(dataDir)

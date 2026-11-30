@@ -10,7 +10,9 @@ import (
 
 	"github.com/docker/docker-agent/pkg/app"
 	"github.com/docker/docker-agent/pkg/paths"
+	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/session"
+	"github.com/docker/docker-agent/pkg/tui/animation"
 	"github.com/docker/docker-agent/pkg/tui/dialog"
 	"github.com/docker/docker-agent/pkg/tui/messages"
 	"github.com/docker/docker-agent/pkg/tui/service/tuistate"
@@ -117,12 +119,47 @@ func TestExplicitSessionDoesNotReplaceSavedTabs(t *testing.T) {
 	m.explicitSession = true
 	m.tuiStore = ts
 	m.restoreTabs(t.Context(), ts, m.supervisor, nil, m.application, m.supervisor.ActiveID(), dir)
+
+	// Opening, reordering, clearing, and closing tabs during an explicit --session
+	// run must leave the saved restore_tabs layout untouched.
+	m.Update(messages.SpawnSessionMsg{WorkingDir: t.TempDir()})
+	m.Update(messages.ReorderTabMsg{FromIdx: 1, ToIdx: 0})
+	m.Update(messages.ClearSessionMsg{})
+	m.Update(messages.CloseTabMsg{SessionID: m.supervisor.ActiveID()})
+
 	tabs, active, err := ts.GetTabs(t.Context())
 	require.NoError(t, err)
 	require.Len(t, tabs, 1)
 	assert.Equal(t, "saved", tabs[0].SessionID)
 	assert.Equal(t, "saved", active)
 	assert.Nil(t, m.activeTab.pendingRestore)
+}
+
+func TestProgramResumeSkipsNoisyMessages(t *testing.T) {
+	m := newTabLifecycleModel(t)
+	updates := 0
+	m.resumeUpdate = func(ProgramResumeSnapshot) { updates++ }
+
+	for _, msg := range []tea.Msg{
+		tea.KeyPressMsg{Code: 'a', Text: "a"},
+		tea.MouseMotionMsg{},
+		tea.MouseWheelMsg{},
+		tea.WindowSizeMsg{Width: 100, Height: 40},
+		animation.TickMsg{},
+		runtime.AgentChoice("root", m.application.Session().ID, "chunk", "chunk"),
+		&runtime.PartialToolCallEvent{},
+		messages.RoutedMsg{Inner: runtime.AgentChoice("root", m.application.Session().ID, "bg", "bg")},
+	} {
+		m.Update(msg)
+	}
+	assert.Equal(t, 0, updates)
+
+	m.Update(messages.ToggleYoloMsg{})
+	assert.Equal(t, 1, updates)
+	m.Update(dialog.CloseDialogMsg{})
+	assert.Equal(t, 2, updates)
+	m.Update(runtime.StreamStopped(m.application.Session().ID, "root", "normal"))
+	assert.Equal(t, 3, updates)
 }
 
 func TestInstanceTabsRestoreOrderActiveAndIsolateTUIState(t *testing.T) {

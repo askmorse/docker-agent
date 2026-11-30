@@ -112,10 +112,16 @@ func TestPendingTabWorkspaceFailureRetainsPreviousTab(t *testing.T) {
 	assert.Equal(t, oldID, m.supervisor.ActiveID())
 	assert.Same(t, oldApp, m.application)
 	assert.Same(t, oldTab, m.activeTab)
-	require.NotNil(t, m.tabs[otherID].pendingRestore)
-	assert.Equal(t, saved.ID, *m.tabs[otherID].pendingRestore)
+	assert.Nil(t, m.tabs[otherID].pendingRestore, "failed restore must clear pendingRestore so later switches use a fresh session")
 	assert.Same(t, placeholder, otherApp.Session())
 	assert.True(t, hasMsg[notification.ShowMsg](collectMsgs(cmd)))
+
+	// Switching to that tab again must open its fresh placeholder session cleanly
+	// instead of bouncing back in a failure loop.
+	_, _ = m.handleSwitchTab(otherID)
+	assert.Equal(t, otherID, m.supervisor.ActiveID())
+	assert.Same(t, otherApp, m.application)
+	assert.Same(t, placeholder, m.application.Session())
 }
 
 func TestPendingTabWorkspaceFailureReplaysAttentionAndSyncsTabBar(t *testing.T) {

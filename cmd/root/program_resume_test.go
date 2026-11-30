@@ -23,12 +23,17 @@ import (
 	"github.com/docker/docker-agent/pkg/tui"
 )
 
+var testResumePackageDir = func() string {
+	wd, _ := os.Getwd()
+	return wd
+}()
+
 func testResumeDataDir(t *testing.T) string {
 	t.Helper()
-	if goruntime.GOOS == "linux" {
-		home, err := os.UserHomeDir()
-		require.NoError(t, err)
-		t.Setenv("TMPDIR", home)
+	if goruntime.GOOS == "linux" && testResumePackageDir != "" {
+		// cmd/root TestMain sets HOME to /tmp/..., which is world-writable (1777) on Linux;
+		// create temp dirs under the checkout directory (0755) and let t.TempDir clean up.
+		t.Setenv("TMPDIR", testResumePackageDir)
 	}
 	dir := t.TempDir()
 	require.NoError(t, os.Chmod(dir, 0o700))
@@ -61,6 +66,7 @@ func newTestResumeReporter(t *testing.T, ctx context.Context, out *bytes.Buffer)
 		store:          instStore,
 		out:            out,
 	}
+	t.Cleanup(r.closeStore)
 	return r, instStore, dataDir
 }
 
@@ -84,6 +90,16 @@ func singleTabSnapshot(store session.Store, sess *session.Session, pending bool)
 func updateResumeAndWait(t *testing.T, r *resumeReporter, snapshot tui.ProgramResumeSnapshot) {
 	t.Helper()
 	r.update(snapshot)
+	require.Eventually(t, func() bool {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		return !r.checking
+	}, time.Second, time.Millisecond)
+}
+
+func clearResumeAndWait(t *testing.T, r *resumeReporter) {
+	t.Helper()
+	r.clear()
 	require.Eventually(t, func() bool {
 		r.mu.Lock()
 		defer r.mu.Unlock()
@@ -133,7 +149,7 @@ func TestResumeReporterOnlyUsesStoredSession(t *testing.T) {
 	updateResumeAndWait(t, r, singleTabSnapshot(store, sess, false))
 	assert.Greater(t, len(output.String()), len(first))
 
-	r.clear()
+	clearResumeAndWait(t, r)
 	assert.Empty(t, r.last)
 	_, err = instStore.Load(r.instanceID)
 	require.ErrorIs(t, err, os.ErrNotExist)
@@ -282,11 +298,21 @@ func TestResumeReporterClearsWhenWorkspacePolicyAppears(t *testing.T) {
 }
 
 func TestResumeReporterRejectsUnusableWorkspace(t *testing.T) {
-	missingDir := filepath.Join(t.TempDir(), "no-such-workspace")
-	for _, dir := range []string{"", "relative", missingDir} {
-		t.Run(dir, func(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		dir  string
+	}{
+		{"empty", ""},
+		{"relative", "relative"},
+		{"missing", "missing"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			var output bytes.Buffer
-			r, _, _ := newTestResumeReporter(t, t.Context(), &output)
+			r, _, baseDir := newTestResumeReporter(t, t.Context(), &output)
+			dir := tc.dir
+			if tc.dir == "missing" {
+				dir = filepath.Join(baseDir, "no-such-workspace")
+			}
 			store := session.NewInMemorySessionStore()
 			t.Cleanup(func() { require.NoError(t, store.Close()) })
 			sess := session.New(session.WithWorkingDir(dir))
@@ -328,7 +354,7 @@ func TestResumeReporterPreservesReportOnCanceledLookup(t *testing.T) {
 	assert.NotEmpty(t, r.last)
 	updateResumeAndWait(t, r, singleTabSnapshot(store, nil, true))
 	assert.Equal(t, before, output.String())
-	r.clear()
+	clearResumeAndWait(t, r)
 	assert.Equal(t, before, output.String())
 	// Instance state on disk must remain intact for terminal restart.
 	_, err := instStore.Load(r.instanceID)
@@ -697,7 +723,7 @@ func TestResumedReporterClearsInheritedStateBeforeFirstLookup(t *testing.T) {
 		r, instStore, dir := newTestResumeReporter(t, t.Context(), &out)
 		saveInherited(t, r, instStore, dir, "tab-1")
 
-		r.clear()
+		clearResumeAndWait(t, r)
 		assert.Contains(t, out.String(), "clear=1")
 		_, err := instStore.Load(r.instanceID)
 		require.ErrorIs(t, err, os.ErrNotExist)
@@ -721,9 +747,109 @@ func TestResumedReporterClearsInheritedStateBeforeFirstLookup(t *testing.T) {
 		saveInherited(t, r, instStore, dir, "tab-1")
 
 		cancel()
-		r.clear()
+		clearResumeAndWait(t, r)
 		assert.Empty(t, out.String())
 		_, err := instStore.Load(r.instanceID)
 		require.NoError(t, err)
 	})
+}
+
+func TestResumeReporterRetriesThrottledSnapshotAfterIdle(t *testing.T) {
+	var out blockingResumeWriter
+	out.release = make(chan struct{})
+	close(out.release)
+	out.started = make(chan struct{})
+
+	var unused bytes.Buffer
+	r, instStore, dir := newTestResumeReporter(t, t.Context(), &unused)
+	r.out = &out
+	r.throttleWindow = 40 * time.Millisecond
+
+	store := session.NewInMemorySessionStore()
+	t.Cleanup(func() { require.NoError(t, store.Close()) })
+	sess := session.New(session.WithWorkingDir(dir))
+
+	// Initial check fails because session is not persisted yet, arming the throttle window.
+	updateResumeAndWait(t, r, singleTabSnapshot(store, sess, false))
+	assert.Empty(t, out.String())
+
+	// Persist session immediately inside the throttle window, emit a single update, and go idle.
+	require.NoError(t, store.AddSession(t.Context(), sess))
+	r.update(singleTabSnapshot(store, sess, false))
+
+	require.Eventually(t, func() bool {
+		saved, err := instStore.Load(r.instanceID)
+		return err == nil && saved.Active == sess.ID && strings.Contains(out.String(), "\x1b]7577;")
+	}, time.Second, 5*time.Millisecond)
+}
+
+func TestResumeReporterClearDoesNotBlockOnWedgedWriterAndFinalizesWithinTimeout(t *testing.T) {
+	var unused bytes.Buffer
+	r, instStore, dir := newTestResumeReporter(t, t.Context(), &unused)
+	r.closeTimeout = 30 * time.Millisecond
+
+	store := session.NewInMemorySessionStore()
+	t.Cleanup(func() { require.NoError(t, store.Close()) })
+	sess := session.New(session.WithWorkingDir(dir))
+	require.NoError(t, store.AddSession(t.Context(), sess))
+
+	// Save initial state to disk so clear has persisted state to remove.
+	updateResumeAndWait(t, r, singleTabSnapshot(store, sess, false))
+	_, err := instStore.Load(r.instanceID)
+	require.NoError(t, err)
+
+	// Wedge stdout on the clear write and ensure neither clear() nor closeStore() hangs.
+	wedged := &blockingResumeWriter{started: make(chan struct{}), release: make(chan struct{})}
+	t.Cleanup(func() { close(wedged.release) })
+	r.out = wedged
+
+	clearDone := make(chan struct{})
+	go func() {
+		r.clear()
+		close(clearDone)
+	}()
+	select {
+	case <-clearDone:
+	case <-time.After(200 * time.Millisecond):
+		t.Fatal("clear() blocked on wedged stdout")
+	}
+
+	select {
+	case <-wedged.started:
+	case <-time.After(time.Second):
+		t.Fatal("clear worker did not start")
+	}
+
+	closeDone := make(chan struct{})
+	go func() {
+		r.closeStore()
+		close(closeDone)
+	}()
+	select {
+	case <-closeDone:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("closeStore() did not respect bounded timeout on wedged stdout")
+	}
+
+	_, err = os.Stat(filepath.Join(dir, "resume-instances", r.instanceID+".json"))
+	require.ErrorIs(t, err, os.ErrNotExist)
+}
+
+func TestIsResumeInstanceInvocation(t *testing.T) {
+	assert.True(t, isResumeInstanceInvocation([]string{"run", "--resume-instance", "0123456789abcdef0123456789abcdef"}))
+	assert.True(t, isResumeInstanceInvocation([]string{"--data-dir", "/tmp/d", "run", "--resume-instance=0123456789abcdef0123456789abcdef"}))
+	assert.False(t, isResumeInstanceInvocation([]string{"run", "./agent.yaml"}))
+	assert.False(t, isResumeInstanceInvocation([]string{"run", "./agent.yaml", "--", "--resume-instance", "0123456789abcdef0123456789abcdef"}))
+}
+
+func TestOpenStoreCreatesMissingDataDir(t *testing.T) {
+	parent := testResumeDataDir(t)
+	missingDataDir := filepath.Join(parent, "nested", "data")
+	r := &resumeReporter{ctx: t.Context(), dataDir: missingDataDir}
+	if !resumeInstanceStoreSupported {
+		t.Skip("instance store unsupported on this build/platform")
+	}
+	require.NoError(t, r.openStore())
+	t.Cleanup(r.closeStore)
+	assert.DirExists(t, filepath.Join(missingDataDir, "resume-instances"))
 }

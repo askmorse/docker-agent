@@ -11,13 +11,17 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
+	"sync"
+	"time"
 )
 
 const (
-	instanceVersion  = 1
-	maxInstanceBytes = 1024 * 1024
-	maxInstanceTabs  = 100
-	instanceDirName  = "resume-instances"
+	instanceVersion     = 1
+	maxInstanceBytes    = 1024 * 1024
+	maxInstanceTabs     = 100
+	instanceDirName     = "resume-instances"
+	StaleInstanceMaxAge = 30 * 24 * time.Hour
 )
 
 var (
@@ -127,7 +131,11 @@ func (i Instance) Validate() error {
 }
 
 // InstanceStore confines reads and atomic replacements to the private state directory.
-type InstanceStore struct{ root *os.Root }
+type InstanceStore struct {
+	root      *os.Root
+	closeOnce sync.Once
+	closeErr  error
+}
 
 // OpenInstanceStore opens (creating if necessary) the private instance state
 // directory inside a verified dataDir.
@@ -152,7 +160,12 @@ func openInstanceStore(dataDir string, create bool) (*InstanceStore, error) {
 	return &InstanceStore{root: root}, nil
 }
 
-func (s *InstanceStore) Close() error { return s.root.Close() }
+func (s *InstanceStore) Close() error {
+	s.closeOnce.Do(func() {
+		s.closeErr = s.root.Close()
+	})
+	return s.closeErr
+}
 
 func instanceName(id string) (string, error) {
 	if !ValidInstanceID(id) {
@@ -250,4 +263,38 @@ func (s *InstanceStore) Delete(id string) error {
 		return err
 	}
 	return s.root.Remove(name)
+}
+
+// Prune removes abandoned instance files and leftover temporary files older
+// than maxAge, never removing keepID.
+func (s *InstanceStore) Prune(now time.Time, maxAge time.Duration, keepID string) {
+	if maxAge <= 0 {
+		return
+	}
+	dir, err := s.root.Open(".")
+	if err != nil {
+		return
+	}
+	entries, err := dir.ReadDir(-1)
+	_ = dir.Close()
+	if err != nil {
+		return
+	}
+	keepName := keepID + ".json"
+	for _, entry := range entries {
+		name := entry.Name()
+		if name == keepName {
+			continue
+		}
+		isInstance := strings.HasSuffix(name, ".json") && ValidInstanceID(strings.TrimSuffix(name, ".json"))
+		isTemp := strings.HasPrefix(name, ".") && strings.HasSuffix(name, ".tmp")
+		if !isInstance && !isTemp {
+			continue
+		}
+		info, err := s.root.Lstat(name)
+		if err != nil || !info.Mode().IsRegular() || now.Sub(info.ModTime()) <= maxAge {
+			continue
+		}
+		_ = s.root.Remove(name)
+	}
 }

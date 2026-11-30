@@ -29,10 +29,16 @@ import (
 	"github.com/docker/docker-agent/pkg/tui/service/tuistate"
 )
 
-func TestResumeInstanceEndToEndMultiTabRestore(t *testing.T) {
+func clearResumeTargetEnvVars(t *testing.T) {
+	t.Helper()
 	for _, envVar := range []string{envModelsGateway, cagentEnvModelsGateway, envDefaultModel, cagentEnvDefaultModel} {
 		t.Setenv(envVar, "")
+		require.NoError(t, os.Unsetenv(envVar))
 	}
+}
+
+func TestResumeInstanceEndToEndMultiTabRestore(t *testing.T) {
+	clearResumeTargetEnvVars(t)
 	dataDir := testResumeDataDir(t)
 	instStore := requireTestInstanceStore(t, dataDir)
 
@@ -216,7 +222,6 @@ func TestResumeInstanceValidationRejectsInvalidInvocations(t *testing.T) {
 		name   string
 		args   []string
 		useTUI bool
-		env    map[string]string
 		want   string
 	}{
 		{name: "positional prompt rejected", args: []string{"run", "--resume-instance", validID, "replay prompt"}, useTUI: true, want: "positional arguments"},
@@ -226,7 +231,6 @@ func TestResumeInstanceValidationRejectsInvalidInvocations(t *testing.T) {
 		{name: "extra flag --config-dir rejected", args: []string{"--config-dir", dir, "run", "--resume-instance", validID}, useTUI: true, want: "other run flags"},
 		{name: "non-tui rejected", args: []string{"run", "--resume-instance", validID}, useTUI: false, want: "interactive terminal"},
 		{name: "invalid id rejected", args: []string{"run", "--resume-instance", "../escape"}, useTUI: true, want: "invalid --resume-instance ID"},
-		{name: "env override rejected", args: []string{"run", "--resume-instance", validID}, useTUI: true, env: map[string]string{envModelsGateway: "http://example.test"}, want: "environment overrides"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := NewRootCmd()
@@ -236,8 +240,7 @@ func TestResumeInstanceValidationRejectsInvalidInvocations(t *testing.T) {
 			id, err := cmd.Flags().GetString("resume-instance")
 			require.NoError(t, err)
 			f := &runExecFlags{resumeInstanceID: id}
-			f.runConfig.EnvProviderOverride = environment.NewMapEnvProvider(tc.env)
-			err = f.validateResumeInstanceInvocation(t.Context(), cmd, cmd.Flags().Args(), tc.useTUI)
+			err = f.validateResumeInstanceInvocation(cmd, cmd.Flags().Args(), tc.useTUI)
 			require.ErrorContains(t, err, tc.want)
 		})
 	}
@@ -248,8 +251,7 @@ func TestResumeInstanceValidationRejectsInvalidInvocations(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, cmd.ParseFlags(rest))
 	f := &runExecFlags{resumeInstanceID: validID}
-	f.runConfig.EnvProviderOverride = environment.NewMapEnvProvider(nil)
-	require.NoError(t, f.validateResumeInstanceInvocation(t.Context(), cmd, cmd.Flags().Args(), true))
+	require.NoError(t, f.validateResumeInstanceInvocation(cmd, cmd.Flags().Args(), true))
 }
 
 func TestResumeInstanceFailsClosedOnBadHooksOrWorkspacePolicy(t *testing.T) {
@@ -323,9 +325,7 @@ func TestOrdinaryExplicitSessionIDBehaviorUnchanged(t *testing.T) {
 }
 
 func TestResumeInstanceIgnoresAliasAndRejectsRuntimeSandbox(t *testing.T) {
-	for _, envVar := range []string{envModelsGateway, cagentEnvModelsGateway, envDefaultModel, cagentEnvDefaultModel} {
-		t.Setenv(envVar, "")
-	}
+	clearResumeTargetEnvVars(t)
 	dataDir := testResumeDataDir(t)
 	instStore := requireTestInstanceStore(t, dataDir)
 
@@ -387,9 +387,7 @@ func TestResumeInstanceIgnoresAliasAndRejectsRuntimeSandbox(t *testing.T) {
 }
 
 func TestResumeInstanceWiresRecallCoordinatorForAllTabs(t *testing.T) {
-	for _, envVar := range []string{envModelsGateway, cagentEnvModelsGateway, envDefaultModel, cagentEnvDefaultModel} {
-		t.Setenv(envVar, "")
-	}
+	clearResumeTargetEnvVars(t)
 	dataDir := testResumeDataDir(t)
 	instStore := requireTestInstanceStore(t, dataDir)
 
@@ -468,8 +466,9 @@ func TestResumeInstanceWiresRecallCoordinatorForAllTabs(t *testing.T) {
 		{sessB.ID, prepared.extraTabs[0].App},
 	} {
 		events := make(chan tea.Msg, 1)
+		ready := make(chan struct{})
 		subCtx, cancel := context.WithCancel(t.Context())
-		go tc.app.SubscribeWith(subCtx, func(msg tea.Msg) {
+		go tc.app.SubscribeReliable(subCtx, func(msg tea.Msg) {
 			if _, ok := msg.(msgtypes.SendMsg); ok {
 				select {
 				case events <- msg:
@@ -477,7 +476,8 @@ func TestResumeInstanceWiresRecallCoordinatorForAllTabs(t *testing.T) {
 				}
 				cancel()
 			}
-		})
+		}, app.WithSubscriptionReady(func() { close(ready) }))
+		<-ready
 		_, _, err := sm.FollowUpSession(t.Context(), tc.id, []api.Message{{Content: "wake " + tc.id}}, "")
 		require.NoError(t, err)
 		select {
@@ -490,4 +490,74 @@ func TestResumeInstanceWiresRecallCoordinatorForAllTabs(t *testing.T) {
 			t.Fatalf("timed out waiting for recall injection on tab %s", tc.id)
 		}
 	}
+}
+
+func TestResumeInstanceValidatesEnvOverridesAgainstRestoredConfigDir(t *testing.T) {
+	clearResumeTargetEnvVars(t)
+	dataDir := testResumeDataDir(t)
+	instStore := requireTestInstanceStore(t, dataDir)
+
+	oldDataDir := paths.GetDataDir()
+	oldConfigDir := paths.GetConfigDir()
+	defaultConfigDir := t.TempDir()
+	savedConfigDir := t.TempDir()
+	paths.SetDataDir(dataDir)
+	paths.SetConfigDir(defaultConfigDir)
+	t.Cleanup(func() {
+		paths.SetDataDir(oldDataDir)
+		paths.SetConfigDir(oldConfigDir)
+	})
+
+	// Put a gateway override in the unrelated default config dir's .env.
+	require.NoError(t, os.WriteFile(filepath.Join(defaultConfigDir, ".env"), []byte("DOCKER_AGENT_MODELS_GATEWAY=http://wrong-default:1111\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(savedConfigDir, ".env"), []byte("CLI_RUNTIME_TEST_TOKEN=test-token\nOPENAI_API_KEY=test-key\n"), 0o600))
+
+	workDir := t.TempDir()
+	canonWork, err := filepath.EvalSymlinks(workDir)
+	require.NoError(t, err)
+	agentPath := filepath.Join(dataDir, "agent.yaml")
+	require.NoError(t, os.WriteFile(agentPath, []byte(fmt.Sprintf(cliRuntimeConfigYAML, "http://127.0.0.1:9999")), 0o600))
+	agentCanon, err := filepath.EvalSymlinks(agentPath)
+	require.NoError(t, err)
+
+	sessionDB := filepath.Join(dataDir, "session.db")
+	dbStore, err := sqlitestore.New(t.Context(), sessionDB)
+	require.NoError(t, err)
+	sess := session.New(session.WithID("cfg-dir-env"), session.WithWorkingDir(workDir))
+	require.NoError(t, dbStore.AddSession(t.Context(), sess))
+	require.NoError(t, dbStore.Close())
+
+	id, err := programresume.NewInstanceID()
+	require.NoError(t, err)
+	require.NoError(t, instStore.Save(id, programresume.Instance{
+		Version:        programresume.Version(),
+		Agent:          agentPath,
+		AgentCanonical: agentCanon,
+		ConfigDir:      savedConfigDir,
+		DataDir:        dataDir,
+		SessionDB:      sessionDB,
+		Active:         sess.ID,
+		Tabs:           []programresume.Tab{{SessionID: sess.ID, WorkingDir: workDir, Canonical: canonWork}},
+	}))
+
+	// Resuming succeeds because savedConfigDir/.env has no model/gateway override.
+	f := &runExecFlags{resumeInstanceID: id}
+	prepared, err := f.prepareResumeInstance(t.Context())
+	require.NoError(t, err)
+	_ = prepared.instanceStore.Close()
+	prepared.cleanupAll()
+
+	// An override inside savedConfigDir/.env is rejected.
+	paths.SetConfigDir(defaultConfigDir)
+	require.NoError(t, os.WriteFile(filepath.Join(savedConfigDir, ".env"), []byte("DOCKER_AGENT_MODELS_GATEWAY=http://saved-override:2222\nCLI_RUNTIME_TEST_TOKEN=test-token\nOPENAI_API_KEY=test-key\n"), 0o600))
+	f2 := &runExecFlags{resumeInstanceID: id}
+	_, err = f2.prepareResumeInstance(t.Context())
+	require.ErrorContains(t, err, "environment overrides")
+
+	// A process-level override is also rejected.
+	require.NoError(t, os.WriteFile(filepath.Join(savedConfigDir, ".env"), []byte("CLI_RUNTIME_TEST_TOKEN=test-token\nOPENAI_API_KEY=test-key\n"), 0o600))
+	f3 := &runExecFlags{resumeInstanceID: id}
+	f3.runConfig.EnvProviderOverride = environment.NewMapEnvProvider(map[string]string{envDefaultModel: "openai/gpt-4o"})
+	_, err = f3.prepareResumeInstance(t.Context())
+	require.ErrorContains(t, err, "environment overrides")
 }

@@ -51,10 +51,10 @@ func (m *appModel) ensureTab(tabID string) *tabModel {
 }
 
 // persistTabsEnabled reports whether tab layout mutations should be persisted
-// to the shared tuistate database. Resumed per-process instances isolate their
-// tab layout so they never contaminate shared restore_tabs state.
+// to the shared tuistate database. Resumed instances and explicit --session
+// runs leave the shared restore_tabs layout untouched.
 func (m *appModel) persistTabsEnabled() bool {
-	return m.tuiStore != nil && !m.isolateTabState
+	return m.tuiStore != nil && !m.isolateTabState && !m.explicitSession
 }
 
 // persistActiveTab writes the active tab ID to the tuistate store.

@@ -5,10 +5,16 @@ import (
 	"path/filepath"
 	"runtime"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+var testPackageDir = func() string {
+	wd, _ := os.Getwd()
+	return wd
+}()
 
 func testInstance(t *testing.T) Instance {
 	t.Helper()
@@ -34,12 +40,10 @@ func testInstanceDataDir(t *testing.T) string {
 	if !instanceStoreSupported {
 		t.Skip("private instance storage is not supported on this build/platform")
 	}
-	if runtime.GOOS == "linux" {
+	if runtime.GOOS == "linux" && testPackageDir != "" {
 		// Linux /tmp is typically 1777 (world-writable); host the temp dir under
-		// $HOME so ancestors match a real user data directory without using os.MkdirTemp.
-		home, err := os.UserHomeDir()
-		require.NoError(t, err)
-		t.Setenv("TMPDIR", home)
+		// the package checkout directory so ancestors are 0755/0700 without touching $HOME.
+		t.Setenv("TMPDIR", testPackageDir)
 	}
 	dir := t.TempDir()
 	require.NoError(t, os.Chmod(dir, 0o700))
@@ -170,4 +174,53 @@ func TestPermissionsHashDeterministic(t *testing.T) {
 	assert.Len(t, h1, 64)
 	assert.Equal(t, h1, h2)
 	assert.NotEqual(t, h1, h3)
+}
+
+func TestInstanceStorePrunesStaleFilesAndKeepsCurrent(t *testing.T) {
+	dir := testInstanceDataDir(t)
+	store, err := OpenInstanceStore(dir)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, store.Close()) })
+
+	staleID, err := NewInstanceID()
+	require.NoError(t, err)
+	freshID, err := NewInstanceID()
+	require.NoError(t, err)
+	keepID, err := NewInstanceID()
+	require.NoError(t, err)
+
+	state := testInstance(t)
+	require.NoError(t, store.Save(staleID, state))
+	require.NoError(t, store.Save(freshID, state))
+	require.NoError(t, store.Save(keepID, state))
+
+	subDir := filepath.Join(dir, instanceDirName)
+	staleTmp := filepath.Join(subDir, ".stale.tmp")
+	notes := filepath.Join(subDir, "notes.txt")
+	require.NoError(t, os.WriteFile(staleTmp, []byte("{}"), 0o600))
+	require.NoError(t, os.WriteFile(notes, []byte("keep"), 0o600))
+
+	now := time.Now()
+	old := now.Add(-StaleInstanceMaxAge - time.Hour)
+	for _, p := range []string{
+		filepath.Join(subDir, staleID+".json"),
+		filepath.Join(subDir, keepID+".json"),
+		staleTmp,
+		notes,
+	} {
+		require.NoError(t, os.Chtimes(p, old, old))
+	}
+
+	store.Prune(now, StaleInstanceMaxAge, keepID)
+
+	_, err = store.Load(staleID)
+	require.ErrorIs(t, err, os.ErrNotExist)
+	_, err = os.Stat(staleTmp)
+	require.ErrorIs(t, err, os.ErrNotExist)
+
+	_, err = store.Load(freshID)
+	require.NoError(t, err)
+	_, err = store.Load(keepID)
+	require.NoError(t, err)
+	assert.FileExists(t, notes)
 }

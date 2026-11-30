@@ -232,7 +232,7 @@ func Execute(ctx context.Context, stdin io.Reader, stdout, stderr io.Writer, arg
 	// release and re-exec before doing any real work. Skipped for invocations
 	// where restarting would be wrong (plugin metadata handshake, shell
 	// completion) and always falls back to the current binary on any failure.
-	if token == "" && selfupdate.Enabled() && !isManagementInvocation(args) {
+	if selfupdate.Enabled() && !isManagementInvocation(args) && !isResumeInstanceInvocation(args) {
 		selfupdate.Run(ctx, stdin, stderr)
 	}
 
@@ -333,6 +333,18 @@ func isManagementInvocation(args []string) bool {
 	// just to print help text.
 	for _, arg := range args {
 		if arg == "--help" || arg == "-h" {
+			return true
+		}
+	}
+	return false
+}
+
+func isResumeInstanceInvocation(args []string) bool {
+	for _, arg := range args {
+		if arg == "--" {
+			return false
+		}
+		if arg == "--resume-instance" || strings.HasPrefix(arg, "--resume-instance=") {
 			return true
 		}
 	}

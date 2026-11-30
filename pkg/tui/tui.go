@@ -967,14 +967,21 @@ func (m *appModel) init() tea.Cmd {
 	var restoreFailure tea.Cmd
 	if tab := m.tabs[activeID]; tab != nil && tab.pendingRestore != nil {
 		oldSessionID := *tab.pendingRestore
+		tab.pendingRestore = nil
 		if store := m.application.SessionStore(); store != nil {
 			if sess, err := store.GetSession(m.ctx(), oldSessionID); err == nil {
 				_, cmd := m.replaceActiveSession(m.ctx(), sess)
 				if m.application.Session() != sess {
 					restoreFailure = cmd
+					m.supervisor.SetRunnerTitle(activeID, "")
+					if m.persistTabsEnabled() {
+						fallbackID := m.application.Session().ID
+						if err := m.tuiStore.UpdateTabSessionID(m.ctx(), oldSessionID, fallbackID); err != nil {
+							slog.Warn("Failed to update fallback tab session ID", "error", err)
+						}
+						m.persistActiveTab(fallbackID)
+					}
 				} else {
-					tab.pendingRestore = nil
-
 					if m.persistTabsEnabled() && sess.WorkingDir != "" {
 						if err := m.tuiStore.UpdateTabWorkingDir(m.ctx(), oldSessionID, sess.WorkingDir); err != nil {
 							slog.Warn("Failed to update persisted working dir", "error", err)
@@ -986,11 +993,7 @@ func (m *appModel) init() tea.Cmd {
 
 					return tea.Batch(m.dialogMgr.Init(), cmd, m.syncInputCursor(), shutdownCmd)
 				}
-			} else {
-				tab.pendingRestore = nil
 			}
-		} else {
-			tab.pendingRestore = nil
 		}
 	}
 
@@ -1034,7 +1037,9 @@ func (m *appModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	if _, ok := msg.(tea.ResumeMsg); ok && m.resumeContinued != nil {
 		m.resumeContinued()
 	}
-	m.updateProgramResume()
+	if shouldUpdateProgramResume(msg) {
+		m.updateProgramResume()
+	}
 	if m.activeTab.editor != oldEditor {
 		if bar := attachmentBarOf(oldEditor); bar != nil {
 			bar.SetFocused(false)
@@ -2263,18 +2268,24 @@ func (m *appModel) handleSwitchTab(sessionID string) (tea.Model, tea.Cmd) {
 	tab := m.ensureTab(sessionID)
 	if tab.pendingRestore != nil {
 		oldSessionID := *tab.pendingRestore
+		tab.pendingRestore = nil
 		m.application = runner.App
 		if store := runner.App.SessionStore(); store != nil {
 			if sess, err := store.GetSession(m.ctx(), oldSessionID); err == nil {
 				model, cmd := m.replaceActiveSession(m.ctx(), sess)
 				if m.application.Session() != sess {
+					m.supervisor.SetRunnerTitle(sessionID, "")
+					if m.persistTabsEnabled() {
+						if err := m.tuiStore.UpdateTabSessionID(m.ctx(), oldSessionID, runner.App.Session().ID); err != nil {
+							slog.Warn("Failed to update fallback tab session ID", "error", err)
+						}
+					}
 					if previous := m.supervisor.SwitchTo(outgoingID); previous != nil {
 						m.application = previous.App
 					}
 					m.syncTabs()
 					return m, tea.Batch(cmd, outgoing.editor.Focus(), m.replayPendingEvent(outgoingID))
 				}
-				tab.pendingRestore = nil
 				m.persistActiveTab(sess.ID)
 
 				if m.persistTabsEnabled() && sess.WorkingDir != "" {
@@ -2288,7 +2299,6 @@ func (m *appModel) handleSwitchTab(sessionID string) (tea.Model, tea.Cmd) {
 			}
 		}
 		// Fall through to normal tab switch if session couldn't be loaded.
-		tab.pendingRestore = nil
 	}
 
 	// Get or create per-session components.

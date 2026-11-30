@@ -322,7 +322,7 @@ func (f *runExecFlags) runRunCommand(cmd *cobra.Command, args []string) (command
 	f.leanChanged = cmd.Flags().Changed("lean")
 
 	if f.resumeInstanceID != "" {
-		if err := f.validateResumeInstanceInvocation(ctx, cmd, args, useTUI); err != nil {
+		if err := f.validateResumeInstanceInvocation(cmd, args, useTUI); err != nil {
 			return err
 		}
 		return f.runResumeInstance(ctx, cmd, cli.NewPrinter(cmd.OutOrStdout()), dataDirExplicitlyConfigured(cmd))

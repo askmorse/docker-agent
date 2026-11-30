@@ -1,8 +1,13 @@
 package tui
 
 import (
+	tea "charm.land/bubbletea/v2"
+
 	"github.com/docker/docker-agent/pkg/app"
+	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/session"
+	"github.com/docker/docker-agent/pkg/tui/dialog"
+	"github.com/docker/docker-agent/pkg/tui/messages"
 )
 
 // ProgramResumeTab is a read-only UI snapshot of one open tab for terminal resume.
@@ -70,6 +75,45 @@ func (m *appModel) programResumeSnapshot() ProgramResumeSnapshot {
 		snapshot.Tabs = append(snapshot.Tabs, entry)
 	}
 	return snapshot
+}
+
+// shouldUpdateProgramResume filters out high-frequency keystrokes, mouse
+// motion/scroll, animation ticks, and streaming token deltas that cannot
+// change the tab set, active tab, session ID, working directory, safety
+// policy, session permissions, or session persistence.
+func shouldUpdateProgramResume(msg tea.Msg) bool {
+	if routed, ok := msg.(messages.RoutedMsg); ok {
+		return shouldUpdateProgramResume(routed.Inner)
+	}
+	switch msg.(type) {
+	case tea.ResumeMsg,
+		dialog.CloseDialogMsg,
+		messages.TabsUpdatedMsg,
+		messages.SpawnSessionMsg,
+		messages.SwitchTabMsg,
+		messages.CloseTabMsg,
+		messages.ReorderTabMsg,
+		messages.NewSessionMsg,
+		messages.ClearSessionMsg,
+		messages.ExitSessionMsg,
+		messages.LoadSessionMsg,
+		messages.BranchFromEditMsg,
+		messages.ForkSessionMsg,
+		messages.DeleteSessionMsg,
+		messages.ToggleYoloMsg,
+		messages.SendMsg,
+		messages.ChangeModelMsg,
+		*runtime.UserMessageEvent,
+		*runtime.StreamStartedEvent,
+		*runtime.StreamStoppedEvent,
+		*runtime.SessionTitleEvent,
+		*runtime.ToolCallResponseEvent,
+		*runtime.ErrorEvent,
+		*runtime.PausedEvent:
+		return true
+	default:
+		return false
+	}
 }
 
 // updateProgramResume hands the UI-owned tab snapshot to the reporter without
